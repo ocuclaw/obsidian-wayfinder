@@ -184,7 +184,7 @@ function renderDesktopControls(right: HTMLElement, controls: ToolbarControls): v
     selectBtn.addEventListener("click", controls.toggleSelectionMode);
   } else {
     const animBtn = right.createEl("button", {
-      cls: `wf-refresh${controls.animate ? " is-active" : ""}`,
+      cls: `wf-refresh wf-anim-toggle${controls.animate ? " is-active" : ""}`,
       attr: {
         "aria-label": controls.animate ? "Turn graph animation off" : "Turn graph animation on",
         "aria-pressed": String(controls.animate),
