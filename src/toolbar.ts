@@ -11,6 +11,8 @@ export interface ToolbarControls {
   syncStatusText: string;
   selectionMode: boolean;
   mode: ViewMode;
+  /** Graph or hybrid: zoom drives the graph canvas; tree-only controls hide. */
+  graphMode: boolean;
   zoom: number;
   anyExpanded: boolean;
   mapChoices: MapChoice[];
@@ -148,19 +150,22 @@ function renderDesktopControls(right: HTMLElement, controls: ToolbarControls): v
     controls.setShowCompletedMaps(!controls.showCompletedMaps),
   );
 
-  const incompleteBtn = right.createEl("button", {
-    cls: `wf-refresh wf-filter-toggle${controls.incompleteTicketsOnly ? " is-active" : ""}`,
-    text: "Incomplete tickets",
-    attr: {
-      "aria-label": controls.incompleteTicketsOnly
-        ? "Show all tickets"
-        : "Show only incomplete tickets",
-      "aria-pressed": String(controls.incompleteTicketsOnly),
-    },
-  });
-  incompleteBtn.addEventListener("click", () =>
-    controls.setIncompleteTicketsOnly(!controls.incompleteTicketsOnly),
-  );
+  // The graph always shows resolved tickets, so this filter is tree/list only.
+  if (!controls.graphMode) {
+    const incompleteBtn = right.createEl("button", {
+      cls: `wf-refresh wf-filter-toggle${controls.incompleteTicketsOnly ? " is-active" : ""}`,
+      text: "Incomplete tickets",
+      attr: {
+        "aria-label": controls.incompleteTicketsOnly
+          ? "Show all tickets"
+          : "Show only incomplete tickets",
+        "aria-pressed": String(controls.incompleteTicketsOnly),
+      },
+    });
+    incompleteBtn.addEventListener("click", () =>
+      controls.setIncompleteTicketsOnly(!controls.incompleteTicketsOnly),
+    );
+  }
 
   const selectBtn = right.createEl("button", {
     cls: `wf-refresh wf-select-toggle${controls.selectionMode ? " is-active" : ""}`,
@@ -173,12 +178,14 @@ function renderDesktopControls(right: HTMLElement, controls: ToolbarControls): v
   selectBtn.createSpan({ text: controls.selectionMode ? "Selecting" : "Select" });
   selectBtn.addEventListener("click", controls.toggleSelectionMode);
 
-  const foldBtn = right.createEl("button", {
-    cls: "wf-refresh",
-    attr: { "aria-label": controls.anyExpanded ? "Collapse all maps" : "Expand all maps" },
-  });
-  setIcon(foldBtn, controls.anyExpanded ? "chevrons-down-up" : "chevrons-up-down");
-  foldBtn.addEventListener("click", () => controls.toggleAllMaps(controls.anyExpanded));
+  if (!controls.graphMode) {
+    const foldBtn = right.createEl("button", {
+      cls: "wf-refresh",
+      attr: { "aria-label": controls.anyExpanded ? "Collapse all maps" : "Expand all maps" },
+    });
+    setIcon(foldBtn, controls.anyExpanded ? "chevrons-down-up" : "chevrons-up-down");
+    foldBtn.addEventListener("click", () => controls.toggleAllMaps(controls.anyExpanded));
+  }
 
   const zoomOut = right.createEl("button", {
     cls: "wf-refresh",
@@ -188,8 +195,8 @@ function renderDesktopControls(right: HTMLElement, controls: ToolbarControls): v
   zoomOut.addEventListener("click", () => controls.adjustZoom(1 / 1.15));
   const zoomLabel = right.createEl("button", {
     cls: "wf-refresh wf-zoom-label",
-    text: `${Math.round(controls.zoom * 100)}%`,
-    attr: { "aria-label": "Reset zoom" },
+    text: controls.graphMode ? "Fit" : `${Math.round(controls.zoom * 100)}%`,
+    attr: { "aria-label": controls.graphMode ? "Fit graph to view" : "Reset zoom" },
   });
   zoomLabel.addEventListener("click", () => controls.setZoom(1));
   const zoomIn = right.createEl("button", {
@@ -213,7 +220,7 @@ function renderDesktopControls(right: HTMLElement, controls: ToolbarControls): v
 
 function showModeMenu(event: MouseEvent, controls: ToolbarControls): void {
   const menu = new Menu();
-  for (const mode of ["tree", "list", "hybrid"] as const) {
+  for (const mode of ["graph", "tree", "list", "hybrid"] as const) {
     menu.addItem((item) =>
       item
         .setTitle(modeLabel(mode))
@@ -226,12 +233,14 @@ function showModeMenu(event: MouseEvent, controls: ToolbarControls): void {
 }
 
 function modeLabel(mode: ViewMode): string {
+  if (mode === "graph") return "Dependency graph";
   if (mode === "tree") return "Dependency tree";
   if (mode === "list") return "Actionability list";
   return "Hybrid";
 }
 
 function modeIcon(mode: ViewMode): string {
+  if (mode === "graph") return "network";
   if (mode === "tree") return "git-fork";
   if (mode === "list") return "list";
   return "columns-2";
@@ -246,7 +255,8 @@ function showMobileMenu(event: MouseEvent, model: Model, controls: ToolbarContro
       .onClick(controls.toggleSelectionMode),
   );
   menu.addSeparator();
-  for (const mode of ["tree", "list", "hybrid"] as const) {
+  // Graph and hybrid (graph + list) are desktop-only.
+  for (const mode of ["tree", "list"] as const) {
     menu.addItem((item) =>
       item
         .setTitle(modeLabel(mode))

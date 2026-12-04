@@ -9,14 +9,16 @@ export class HoverCards {
     this.card = null;
   }
 
-  attach(el: HTMLElement, ticket: Ticket | null, map: MapTree): void {
+  /** `cta` overrides the footer hint (the graph has no inline card buttons). */
+  attach(el: Element, ticket: Ticket | null, map: MapTree | null, cta?: string): void {
     if (Platform.isMobile) return;
     el.addEventListener("mouseenter", () => {
       this.clear();
       const card = document.body.createDiv({ cls: "wf-hovercard" });
       this.card = card;
 
-      const issue = ticket ? ticket.issue : map.issue;
+      const issue = ticket ? ticket.issue : map?.issue;
+      if (!issue) return;
       const row = card.createDiv({ cls: "wf-row1" });
       row.createSpan({ cls: "wf-num", text: `#${issue.number}` });
       if (ticket) {
@@ -58,9 +60,9 @@ export class HoverCards {
       });
       card.createDiv({
         cls: "wf-hc-cta",
-        text: ticket
+        text: cta ?? (ticket
           ? "Click for details + comments · ⧉ copies /wayfinder · ↗ opens GitHub"
-          : "Click to expand/collapse · ⓘ details + comments · ⧉ copies /wayfinder",
+          : "Click to expand/collapse · ⓘ details + comments · ⧉ copies /wayfinder"),
       });
 
       const rect = el.getBoundingClientRect();

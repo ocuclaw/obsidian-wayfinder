@@ -15,8 +15,9 @@ import {
   type Ticket,
 } from "./model";
 import { renderToolbar, type MapChoice, type ToolbarControls } from "./toolbar";
+import { GraphCanvas } from "./graph";
 import { drawAllEdges, renderTree } from "./tree";
-import { parseViewMode, projectView, type ViewMode } from "./view-state";
+import { isGraphMode, parseViewMode, projectView, type ViewMode } from "./view-state";
 
 export const VIEW_TYPE_WAYFINDER = "wayfinder-maps-view";
 
@@ -26,6 +27,7 @@ const HIDDEN_REPOS_KEY = "wayfinder-hidden-repos";
 const SELECTED_MAP_KEY = "wayfinder-selected-map";
 const SHOW_COMPLETED_MAPS_KEY = "wayfinder-show-completed-maps";
 const INCOMPLETE_TICKETS_ONLY_KEY = "wayfinder-incomplete-tickets-only";
+/** One-time switch of existing desktop installs to the graph view. */
 const ZOOM_MIN = 0.5;
 const ZOOM_MAX = 2;
 
@@ -36,10 +38,18 @@ export class WayfinderView extends ItemView {
   private selectionMode = false;
   private selectedIssues = new Set<string>();
 
-  /** Per-device (localStorage, not synced): phones default to list, desktops to tree. */
+  /**
+   * Per-device (localStorage, not synced): phones default to list, desktops to
+   * tree. Graph and hybrid are desktop-only, so phones fall back to list.
+   */
   private get mode(): ViewMode {
-    return parseViewMode(window.localStorage.getItem(MODE_KEY)) ??
-      (Platform.isMobile ? "list" : "tree");
+    const stored = parseViewMode(window.localStorage.getItem(MODE_KEY));
+    if (Platform.isMobile) return stored && !isGraphMode(stored) ? stored : "list";
+    return stored ?? "tree";
+  }
+
+  private get graphMode(): boolean {
+    return isGraphMode(this.mode);
   }
 
   private set mode(m: ViewMode) {
@@ -65,6 +75,7 @@ export class WayfinderView extends ItemView {
   }
 
   private setZoom(z: number): void {
+    if (this.graphMode) return;
     const clamped = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(z * 100) / 100));
     window.localStorage.setItem(ZOOM_KEY, String(clamped));
     const wrap = this.contentEl.querySelector<HTMLElement>(".wf-zoom");
@@ -74,6 +85,7 @@ export class WayfinderView extends ItemView {
     this.scheduleEdges();
   }
   private hoverCards = new HoverCards();
+  private graph = new GraphCanvas();
   private resizeObserver: ResizeObserver | null = null;
 
   constructor(leaf: WorkspaceLeaf, private plugin: WayfinderPlugin) {
@@ -129,6 +141,7 @@ export class WayfinderView extends ItemView {
       "wheel",
       (e: WheelEvent) => {
         if (!e.ctrlKey && !e.metaKey) return;
+        if (this.graphMode) return; // the graph canvas handles its own zoom
         e.preventDefault();
         this.setZoom(this.zoom * (e.deltaY < 0 ? 1.08 : 1 / 1.08));
       },
@@ -172,6 +185,7 @@ export class WayfinderView extends ItemView {
     window.cancelAnimationFrame(this.edgeRaf);
     this.hoverCards.clear();
     this.resizeObserver?.disconnect();
+    this.graph.destroy();
   }
 
   private startPolling(): void {
@@ -325,6 +339,8 @@ export class WayfinderView extends ItemView {
   private render(): void {
     const root = this.contentEl;
     const scrollTop = root.scrollTop;
+    const sideScrollTop = root.querySelector<HTMLElement>(".wf-graph-side")?.scrollTop ?? 0;
+    const graphMode = this.graphMode;
     const mapScrollLeft = new Map<string, number>();
     for (const scroller of Array.from(root.querySelectorAll<HTMLElement>(".wf-tree-scroll"))) {
       const mapKey = scroller.dataset.mapKey;
@@ -334,6 +350,7 @@ export class WayfinderView extends ItemView {
     root.empty();
     root.addClass("wayfinder-view");
     root.classList.toggle("wf-selecting", this.selectionMode);
+    root.classList.toggle("wf-graph-mode", graphMode);
     this.hoverCards.clear();
     this.resizeObserver?.disconnect();
     this.resizeObserver = new ResizeObserver(() => {
@@ -378,7 +395,8 @@ export class WayfinderView extends ItemView {
     const projection = projectView(model, {
       selectedMapKey: requestedMapKey,
       showCompletedMaps: this.showCompletedMaps,
-      incompleteTicketsOnly: this.incompleteTicketsOnly,
+      // The graph always shows resolved tickets: they are the hubs' inner ring.
+      incompleteTicketsOnly: graphMode ? false : this.incompleteTicketsOnly,
     });
     if (requestedMapKey !== null && projection.selectedMapKey === null) {
       window.localStorage.removeItem(SELECTED_MAP_KEY);
@@ -405,6 +423,12 @@ export class WayfinderView extends ItemView {
       root.createDiv({ text: this.plugin.configError, cls: "wf-error" });
     }
     for (const error of this.errorLines()) root.createDiv({ text: error, cls: "wf-error" });
+    if (graphMode) {
+      this.renderGraph(root, visibleModel, sideScrollTop);
+      if (this.selectionMode) this.renderSelectBar(root, visibleModel);
+      this.rememberUpdated();
+      return;
+    }
     const zoomWrap = root.createDiv({ cls: "wf-zoom" });
     zoomWrap.setCssStyles({ zoom: String(this.zoom) });
     if (visibleModel.orphans.length > 0) this.renderOrphans(zoomWrap, visibleModel.orphans);
@@ -424,6 +448,12 @@ export class WayfinderView extends ItemView {
       const scrollLeft = mapScrollLeft.get(scroller.dataset.mapKey ?? "");
       if (scrollLeft !== undefined) scroller.scrollLeft = scrollLeft;
     }
+    this.rememberUpdated();
+    // Edges need final geometry — draw after layout settles.
+    this.scheduleEdges();
+  }
+
+  private rememberUpdated(): void {
     this.prevUpdated = new Map(
       this.shownRepos.flatMap((repo) =>
         (this.plugin.snapshots[repo]?.issues ?? []).map((issue) => [
@@ -432,8 +462,45 @@ export class WayfinderView extends ItemView {
         ]),
       ),
     );
-    // Edges need final geometry — draw after layout settles.
-    this.scheduleEdges();
+  }
+
+  // ── graph ────────────────────────────────────────────────────────────────
+
+  private renderGraph(root: HTMLElement, model: Model, sideScrollTop: number): void {
+    if (model.maps.length === 0 && model.orphans.length === 0) {
+      root.createDiv({
+        cls: "wf-empty",
+        text: this.showCompletedMaps
+          ? "No maps found."
+          : "No active maps. Show completed maps to view completed work.",
+      });
+      return;
+    }
+    let host: HTMLElement;
+    if (this.mode === "hybrid") {
+      const split = root.createDiv({ cls: "wf-graph-hybrid" });
+      host = split.createDiv({ cls: "wf-graph-host" });
+      const side = split.createDiv({ cls: "wf-graph-side" });
+      for (const map of model.maps) {
+        side.createDiv({ cls: "wf-pane-heading", text: `#${map.issue.number} ${map.issue.title}` });
+        renderList(side, map, this.ticketCardOptions());
+      }
+      side.scrollTop = sideScrollTop;
+    } else {
+      host = root.createDiv({ cls: "wf-graph-host" });
+    }
+    this.graph.mount(host, model.maps, model.orphans, {
+      app: this.app,
+      plugin: this.plugin,
+      hoverCards: this.hoverCards,
+      selectionMode: this.selectionMode,
+      selected: (ticket) => this.selectedIssues.has(issueKey(ticket.repo, ticket.issue.number)),
+      changed: (node) => {
+        const issue = node.ticket ? node.ticket.issue : node.map?.issue;
+        return issue ? this.changedSinceLastRender(node.repo, issue) : false;
+      },
+      select: (ticket) => this.toggleTicketSelection(ticket),
+    });
   }
 
   /** True when this issue is new or changed since the previous render. */
@@ -460,6 +527,7 @@ export class WayfinderView extends ItemView {
       syncStatusText: this.syncStatusText(model, shown.size),
       selectionMode: this.selectionMode,
       mode: this.mode,
+      graphMode: this.graphMode,
       zoom: this.zoom,
       anyExpanded,
       mapChoices: this.mapChoices(model),
@@ -469,8 +537,9 @@ export class WayfinderView extends ItemView {
       repos: this.configuredRepos.map((repo) => ({ repo, shown: shown.has(repo) })),
       toggleSelectionMode: () => this.toggleSelectionMode(),
       toggleAllMaps: (expanded: boolean) => this.toggleAllMaps(visibleModel, expanded),
-      setZoom: (zoom: number) => this.setZoom(zoom),
-      adjustZoom: (factor: number) => this.setZoom(this.zoom * factor),
+      setZoom: (zoom: number) => (this.graphMode ? this.graph.fit() : this.setZoom(zoom)),
+      adjustZoom: (factor: number) =>
+        this.graphMode ? this.graph.zoomBy(factor) : this.setZoom(this.zoom * factor),
       setMode: (mode: ViewMode) => this.setViewMode(mode),
       setSelectedMap: (key: string | null) => this.setSelectedMap(key),
       setShowCompletedMaps: (show: boolean) => this.setShowCompletedMaps(show),
@@ -767,20 +836,9 @@ export class WayfinderView extends ItemView {
       return;
     }
 
-    if (this.mode === "tree") {
-      const tree = renderTree(section, map, this.ticketCardOptions());
-      this.resizeObserver?.observe(tree);
-      return;
-    }
-
-    const hybrid = section.createDiv({ cls: "wf-hybrid" });
-    const dependencies = hybrid.createDiv({ cls: "wf-hybrid-pane" });
-    dependencies.createDiv({ cls: "wf-pane-heading", text: "Dependencies" });
-    const tree = renderTree(dependencies, map, this.ticketCardOptions());
+    // Graph and hybrid render through renderGraph; only tree reaches here.
+    const tree = renderTree(section, map, this.ticketCardOptions());
     this.resizeObserver?.observe(tree);
-    const actionability = hybrid.createDiv({ cls: "wf-hybrid-pane" });
-    actionability.createDiv({ cls: "wf-pane-heading", text: "Actionability" });
-    renderList(actionability, map, this.ticketCardOptions());
   }
 
   private ticketCardOptions(): Omit<TicketCardOptions, "asRow"> {

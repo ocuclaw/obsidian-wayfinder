@@ -1,0 +1,676 @@
+/**
+ * Force-directed dependency graph (Gource-style): every map and ticket is a
+ * colour-coded circle; map hubs anchor their tickets, blockers link outward to
+ * what they block. The canvas outlives individual renders — the view rebuilds
+ * its DOM on every data change, so node positions, pins and the viewport are
+ * kept here and re-applied on each mount.
+ */
+import { Menu, Platform, type App } from "obsidian";
+import {
+  forceLink,
+  forceManyBody,
+  forceSimulation,
+  forceX,
+  forceY,
+  type Simulation,
+  type SimulationLinkDatum,
+  type SimulationNodeDatum,
+} from "d3-force";
+import { buildGraph, structureKey, type GraphData, type GraphLink, type GraphNode } from "./graph-model";
+import type { HoverCards } from "./hover";
+import type WayfinderPlugin from "./main";
+import { TicketModal } from "./modal";
+import type { MapTree, Ticket } from "./model";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const WAVE_AMP = 1.6;
+const R_MAP = 20;
+const R_OPEN = 9;
+const R_CLOSED = 5;
+const ZOOM_MIN = 0.15;
+const ZOOM_MAX = 4;
+const DRAG_THRESHOLD = 4;
+const HOVER_CTA = "Click for details + comments · right-click for actions";
+
+interface SimNode extends SimulationNodeDatum {
+  id: string;
+  data: GraphNode;
+  r: number;
+}
+
+interface Box {
+  l: number;
+  r: number;
+  t: number;
+  b: number;
+}
+
+/** Bounding box (relative to the node centre) covering the dot AND its label. */
+function nodeBox(node: SimNode): Box {
+  const pad = 4;
+  if (node.data.kind === "map") {
+    const half = (`#${node.data.number}`.length * 6.6) / 2 + pad;
+    return { l: -half, r: half, t: -node.r - pad, b: node.r + 22 + 6 + pad };
+  }
+  const width = `#${node.data.number}`.length * 6.2;
+  const h = Math.max(node.r, 7) + pad;
+  return { l: -node.r - pad, r: node.r + 4 + width + pad, t: -h, b: h };
+}
+
+/** Rectangular collision force so labels repel each other and other nodes. */
+function boxCollide(): ((alpha: number) => void) & { initialize: (nodes: SimNode[]) => void } {
+  let nodes: SimNode[] = [];
+  let boxes: Box[] = [];
+  const force = (alpha: number): void => {
+    boxes = nodes.map(nodeBox);
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        const a = nodes[i];
+        const b = nodes[j];
+        const ba = boxes[i];
+        const bb = boxes[j];
+        const ax = (a.x ?? 0), ay = (a.y ?? 0), bx = (b.x ?? 0), by = (b.y ?? 0);
+        const ox = Math.min(ax + ba.r, bx + bb.r) - Math.max(ax + ba.l, bx + bb.l);
+        const oy = Math.min(ay + ba.b, by + bb.b) - Math.max(ay + ba.t, by + bb.t);
+        if (ox <= 0 || oy <= 0) continue;
+        const aFixed = a.fx != null;
+        const bFixed = b.fx != null;
+        if (aFixed && bFixed) continue;
+        const share = aFixed || bFixed ? 1 : 0.5;
+        const k = Math.max(0.3, alpha) * 0.9;
+        if (ox < oy) {
+          const dir = (ax + (ba.l + ba.r) / 2) <= (bx + (bb.l + bb.r) / 2) ? -1 : 1;
+          const push = ox * share * k;
+          if (!aFixed) a.vx = (a.vx ?? 0) + dir * push;
+          if (!bFixed) b.vx = (b.vx ?? 0) - dir * push;
+        } else {
+          const dir = (ay + (ba.t + ba.b) / 2) <= (by + (bb.t + bb.b) / 2) ? -1 : 1;
+          const push = oy * share * k;
+          if (!aFixed) a.vy = (a.vy ?? 0) + dir * push;
+          if (!bFixed) b.vy = (b.vy ?? 0) - dir * push;
+        }
+      }
+    }
+  };
+  force.initialize = (n: SimNode[]): void => {
+    nodes = n;
+  };
+  return force;
+}
+
+/**
+ * Radial layering: each ticket is pulled to a ring around its map hub whose
+ * radius grows with its dependency layer, so blockers sit inside what they
+ * block and chains fan outward instead of folding back through the hub.
+ */
+function radialLayers(byId: () => Map<string, SimNode>): ((alpha: number) => void) & {
+  initialize: (nodes: SimNode[]) => void;
+} {
+  let nodes: SimNode[] = [];
+  const force = (alpha: number): void => {
+    const all = byId();
+    for (const node of nodes) {
+      const { data } = node;
+      if (data.kind !== "ticket" || !data.ticket || data.mapId === null) continue;
+      const hub = all.get(data.mapId);
+      if (!hub) continue;
+      const hx = hub.x ?? 0;
+      const hy = hub.y ?? 0;
+      const dx = (node.x ?? 0) - hx;
+      const dy = (node.y ?? 0) - hy;
+      const dist = Math.hypot(dx, dy) || 1;
+      const target = 110 + data.ticket.layer * 85;
+      const pull = (target - dist) * 0.12 * alpha;
+      node.vx = (node.vx ?? 0) + (dx / dist) * pull;
+      node.vy = (node.vy ?? 0) + (dy / dist) * pull;
+    }
+  };
+  force.initialize = (n: SimNode[]): void => {
+    nodes = n;
+  };
+  return force;
+}
+
+interface SimLink extends SimulationLinkDatum<SimNode> {
+  data: GraphLink;
+}
+
+export interface GraphMountOptions {
+  app: App;
+  plugin: WayfinderPlugin;
+  hoverCards: HoverCards;
+  selectionMode: boolean;
+  selected(ticket: Ticket): boolean;
+  changed(node: GraphNode): boolean;
+  select(ticket: Ticket): void;
+}
+
+interface Gesture {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  moved: boolean;
+  node: SimNode | null;
+  origin: { x: number; y: number };
+}
+
+export class GraphCanvas {
+  private simNodes = new Map<string, SimNode>();
+  private waveTime = 0;
+  private waveFrame: number | null = null;
+  private pinned = new Set<string>();
+  private sim: Simulation<SimNode, SimLink> = forceSimulation<SimNode, SimLink>()
+    .stop()
+    .on("tick", () => this.draw());
+  private view = { x: 0, y: 0, k: 1 };
+  /** Viewport has been placed (fit or user-moved) at least once. */
+  private placed = false;
+  /** User panned/zoomed since the last fit — don't auto-refit on resize. */
+  private userMoved = false;
+  private lastKey: string | null = null;
+  private lastMapIds = "";
+
+  private host: HTMLElement | null = null;
+  private svg: SVGSVGElement | null = null;
+  private viewport: SVGGElement | null = null;
+  private nodeEls = new Map<string, SVGGElement>();
+  private edgeEls: { link: SimLink; el: SVGLineElement }[] = [];
+  private links: SimLink[] = [];
+  private resizeObserver: ResizeObserver | null = null;
+  private gesture: Gesture | null = null;
+  private options: GraphMountOptions | null = null;
+
+  /** Render `maps`/`orphans` into `host`, keeping layout state from earlier mounts. */
+  mount(host: HTMLElement, maps: MapTree[], orphans: Ticket[], options: GraphMountOptions): void {
+    this.options = options;
+    const graph = buildGraph(maps, orphans);
+    const key = structureKey(graph);
+    const mapIds = graph.nodes
+      .filter((node) => node.kind === "map")
+      .map((node) => node.id)
+      .join(",");
+    const firstLayout = this.lastKey === null || mapIds !== this.lastMapIds;
+    const resettle = !firstLayout && key !== this.lastKey;
+    this.lastKey = key;
+    this.lastMapIds = mapIds;
+
+    this.reconcile(graph);
+    this.buildDom(host, graph);
+    this.startWaves();
+
+    if (firstLayout) {
+      // Pre-settle so the first paint is already close to its final shape,
+      // then let the tail of the simulation run live.
+      this.sim.alpha(1);
+      for (let i = 0; i < 160; i++) this.sim.tick();
+      this.fit();
+      this.sim.restart();
+    } else if (resettle) {
+      this.sim.alpha(0.5).restart();
+    } else {
+      this.draw();
+    }
+  }
+
+  destroy(): void {
+    this.stopWaves();
+    this.sim.stop();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+  }
+
+  zoomBy(factor: number): void {
+    const rect = this.svg?.getBoundingClientRect();
+    if (!rect) return;
+    this.zoomAround(rect.width / 2, rect.height / 2, factor);
+  }
+
+  /** Scale and centre so every node is visible. */
+  fit(): void {
+    const svg = this.svg;
+    if (!svg || this.simNodes.size === 0) return;
+    const { width, height } = svg.getBoundingClientRect();
+    if (width === 0 || height === 0) return;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const node of this.simNodes.values()) {
+      const pad = node.r + (node.data.kind === "map" ? 40 : 22);
+      minX = Math.min(minX, (node.x ?? 0) - pad);
+      maxX = Math.max(maxX, (node.x ?? 0) + pad);
+      minY = Math.min(minY, (node.y ?? 0) - pad);
+      maxY = Math.max(maxY, (node.y ?? 0) + pad);
+    }
+    const k = clamp(Math.min(width / (maxX - minX), height / (maxY - minY), 2), ZOOM_MIN, ZOOM_MAX);
+    this.view = {
+      k,
+      x: width / 2 - ((minX + maxX) / 2) * k,
+      y: height / 2 - ((minY + maxY) / 2) * k,
+    };
+    this.placed = true;
+    this.userMoved = false;
+    this.applyView();
+  }
+
+  // ── layout state ─────────────────────────────────────────────────────────
+
+  private reconcile(graph: GraphData): void {
+    const previous = this.simNodes;
+    const next = new Map<string, SimNode>();
+    const parentOf = new Map<string, string>();
+    for (const link of graph.links) if (!parentOf.has(link.target)) parentOf.set(link.target, link.source);
+
+    const mapNodes = graph.nodes.filter((node) => node.kind === "map");
+    const singleMap = mapNodes.length === 1;
+    const spread = 150 * Math.sqrt(mapNodes.length);
+
+    // Maps first so their tickets can be seeded around them.
+    const ordered = [...mapNodes, ...graph.nodes.filter((node) => node.kind !== "map")];
+    ordered.forEach((data) => {
+      let node = previous.get(data.id);
+      if (!node) {
+        node = { id: data.id, data, r: 0 };
+        const anchor = next.get(parentOf.get(data.id) ?? "") ?? next.get(data.mapId ?? "");
+        if (data.kind === "map") {
+          const index = mapNodes.indexOf(data);
+          const angle = (index / mapNodes.length) * Math.PI * 2;
+          node.x = singleMap ? 0 : Math.cos(angle) * spread;
+          node.y = singleMap ? 0 : Math.sin(angle) * spread;
+        } else if (anchor) {
+          node.x = (anchor.x ?? 0) + jitter(40);
+          node.y = (anchor.y ?? 0) + jitter(40);
+        } else {
+          node.x = jitter(spread + 200);
+          node.y = jitter(spread + 200);
+        }
+      }
+      node.data = data;
+      node.r = data.kind === "map" ? R_MAP : data.closed ? R_CLOSED : R_OPEN;
+      if (this.pinned.has(data.id)) {
+        node.fx = node.fx ?? node.x;
+        node.fy = node.fy ?? node.y;
+      } else if (data.kind === "map" && singleMap) {
+        node.fx = 0;
+        node.fy = 0;
+      } else {
+        node.fx = null;
+        node.fy = null;
+      }
+      next.set(data.id, node);
+    });
+    for (const id of this.pinned) if (!next.has(id)) this.pinned.delete(id);
+    this.simNodes = next;
+
+    this.links = graph.links.map((data) => ({ data, source: data.source, target: data.target }));
+    const charge = (): number => -340;
+    const hold = (node: SimNode): number =>
+      node.data.kind === "map" ? 0.16 : node.data.mapId === null ? 0.03 : 0;
+    this.sim
+      .nodes([...next.values()])
+      .force(
+        "link",
+        forceLink<SimNode, SimLink>(this.links)
+          .id((node) => node.id)
+          .distance((link) => (link.data.kind === "root" ? 70 : 60)),
+      )
+      .force("radial", radialLayers(() => this.simNodes))
+      .force("charge", forceManyBody<SimNode>().strength(charge).distanceMax(450))
+      .force(
+        "collide",
+        boxCollide(),
+      )
+      // Only maps and orphans are held near the origin; tickets have no gravity.
+      .force("x", forceX<SimNode>(0).strength(hold))
+      .force("y", forceY<SimNode>(0).strength(hold));
+  }
+
+  // ── DOM ──────────────────────────────────────────────────────────────────
+
+  private buildDom(host: HTMLElement, graph: GraphData): void {
+    this.resizeObserver?.disconnect();
+    this.host = host;
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.addClass("wf-graph-svg");
+    host.appendChild(svg);
+    this.svg = svg;
+    const viewport = svgEl(svg, "g", "wf-graph-viewport");
+    this.viewport = viewport;
+    const edges = svgEl(viewport, "g", "wf-graph-edges");
+    const nodes = svgEl(viewport, "g", "wf-graph-nodes");
+
+    const byId = this.simNodes;
+    this.edgeEls = this.links.map((link) => {
+      const el = svgEl(edges, "line", edgeClass(link.data, byId));
+      return { link, el };
+    });
+
+    this.nodeEls = new Map();
+    // Draw maps last so hubs sit on top of their spokes.
+    const order = [...graph.nodes].sort(
+      (a, b) => Number(a.kind === "map") - Number(b.kind === "map") || Number(b.closed) - Number(a.closed),
+    );
+    for (const data of order) {
+      const node = byId.get(data.id);
+      if (node) this.nodeEls.set(data.id, this.buildNode(nodes, node));
+    }
+
+    this.registerGestures(svg);
+    this.applyView();
+    this.resizeObserver = new ResizeObserver(() => {
+      if (!this.placed || !this.userMoved) this.fit();
+    });
+    this.resizeObserver.observe(host);
+  }
+
+  private buildNode(parent: SVGGElement, node: SimNode): SVGGElement {
+    const options = this.options!;
+    const data = node.data;
+    const ticket = data.ticket;
+    const classes = ["wf-gnode", `wf-t-${ticket ? ticket.type : "map"}`];
+    if (data.kind === "map") classes.push("wf-gnode-map");
+    if (data.closed) classes.push("wf-gnode-closed");
+    if (ticket?.frontier) classes.push("wf-gnode-frontier");
+    if (!data.closed) classes.push("wf-gnode-open");
+    if (ticket && !data.closed && (ticket.openBlockers.length > 0 || ticket.unverified)) {
+      classes.push("wf-gnode-blocked");
+    }
+    if (this.pinned.has(data.id)) classes.push("wf-gnode-pinned");
+    const selected = options.selectionMode && ticket?.frontier && options.selected(ticket);
+    if (selected) classes.push("wf-gnode-selected");
+
+    const g = svgEl(parent, "g", classes.join(" "));
+    g.dataset.id = data.id;
+    g.setAttr("tabindex", "0");
+    g.setAttr("role", "button");
+    const issue = ticket ? ticket.issue : data.map?.issue;
+    g.setAttr("aria-label", `#${data.number} ${issue?.title ?? ""}`);
+
+    if (data.kind === "map" && data.map) {
+      const ringR = node.r + 5;
+      svgEl(g, "circle", "wf-gnode-track").setAttr("r", String(ringR));
+      const progress = svgEl(g, "circle", "wf-gnode-progress");
+      progress.setAttr("r", String(ringR));
+      const circumference = 2 * Math.PI * ringR;
+      const pct = data.map.total ? data.map.resolved / data.map.total : 0;
+      progress.setAttr("stroke-dasharray", `${circumference * pct} ${circumference}`);
+      progress.setAttr("transform", "rotate(-90)");
+    }
+    if (ticket?.frontier || data.kind === "ticket") {
+      svgEl(g, "circle", "wf-gnode-halo").setAttr("r", String(node.r + 3));
+    }
+    if (selected) svgEl(g, "circle", "wf-gnode-sel").setAttr("r", String(node.r + 6));
+    if (options.changed(data)) svgEl(g, "circle", "wf-gnode-pulse").setAttr("r", String(node.r + 2));
+    svgEl(g, "circle", "wf-gnode-dot").setAttr("r", String(node.r));
+
+    const label = svgEl(g, "text", "wf-gnode-label");
+    if (data.kind === "map") {
+      label.textContent = `#${data.number}`;
+      label.setAttr("text-anchor", "middle");
+      label.setAttr("y", String(node.r + 22));
+    } else {
+      label.textContent = `#${data.number}`;
+      label.setAttr("x", String(node.r + 4));
+      label.setAttr("dy", "0.35em");
+    }
+
+    if (!Platform.isMobile) {
+      options.hoverCards.attach(g, ticket, data.map, HOVER_CTA);
+    }
+    g.addEventListener("keydown", (event: KeyboardEvent) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      this.activate(node);
+    });
+    g.addEventListener("contextmenu", (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      options.hoverCards.clear();
+      this.showMenu(event, node);
+    });
+    return g;
+  }
+
+  /** Visual-only "liquid" offset: slow travelling waves; the simulation never sees it. */
+  private wobble(node: SimNode): [number, number] {
+    const x = node.x ?? 0;
+    const y = node.y ?? 0;
+    const t = this.waveTime;
+    const a = x * 0.011 + y * 0.007 - t * 0.9;
+    const b = y * 0.013 - x * 0.006 - t * 0.65;
+    return [WAVE_AMP * (Math.sin(a) + 0.5 * Math.sin(b + 1.7)), WAVE_AMP * (Math.cos(b) + 0.5 * Math.cos(a + 0.9))];
+  }
+
+  private startWaves(): void {
+    this.stopWaves();
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    const loop = (ms: number): void => {
+      this.waveTime = ms / 1000;
+      this.draw();
+      this.waveFrame = window.requestAnimationFrame(loop);
+    };
+    this.waveFrame = window.requestAnimationFrame(loop);
+  }
+
+  private stopWaves(): void {
+    if (this.waveFrame !== null) window.cancelAnimationFrame(this.waveFrame);
+    this.waveFrame = null;
+  }
+
+  private draw(): void {
+    for (const [id, el] of this.nodeEls) {
+      const node = this.simNodes.get(id);
+      if (!node) continue;
+      const [ox, oy] = this.wobble(node);
+      el.setAttr("transform", `translate(${round((node.x ?? 0) + ox)},${round((node.y ?? 0) + oy)})`);
+    }
+    for (const { link, el } of this.edgeEls) {
+      const source = link.source as SimNode;
+      const target = link.target as SimNode;
+      if (typeof source !== "object" || typeof target !== "object") continue;
+      const [sx, sy] = this.wobble(source);
+      const [tx, ty] = this.wobble(target);
+      el.setAttr("x1", String(round((source.x ?? 0) + sx)));
+      el.setAttr("y1", String(round((source.y ?? 0) + sy)));
+      el.setAttr("x2", String(round((target.x ?? 0) + tx)));
+      el.setAttr("y2", String(round((target.y ?? 0) + ty)));
+    }
+  }
+
+  private applyView(): void {
+    this.viewport?.setAttr(
+      "transform",
+      `translate(${round(this.view.x)},${round(this.view.y)}) scale(${this.view.k})`,
+    );
+  }
+
+  private zoomAround(px: number, py: number, factor: number): void {
+    const k = clamp(this.view.k * factor, ZOOM_MIN, ZOOM_MAX);
+    const ratio = k / this.view.k;
+    this.view = { k, x: px - (px - this.view.x) * ratio, y: py - (py - this.view.y) * ratio };
+    this.placed = true;
+    this.userMoved = true;
+    this.applyView();
+  }
+
+  // ── interaction ──────────────────────────────────────────────────────────
+
+  private registerGestures(svg: SVGSVGElement): void {
+    svg.addEventListener(
+      "wheel",
+      (event: WheelEvent) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const rect = svg.getBoundingClientRect();
+        // Trackpad pinch arrives as ctrl+wheel with small deltas.
+        const speed = event.ctrlKey ? 0.01 : 0.0015;
+        this.zoomAround(event.clientX - rect.left, event.clientY - rect.top, Math.exp(-event.deltaY * speed));
+      },
+      { passive: false },
+    );
+
+    svg.addEventListener("pointerdown", (event: PointerEvent) => {
+      if (event.button !== 0) return;
+      const nodeEl = (event.target as Element).closest<SVGGElement>(".wf-gnode");
+      const node = nodeEl ? this.simNodes.get(nodeEl.dataset.id ?? "") ?? null : null;
+      this.gesture = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        moved: false,
+        node,
+        origin: { x: this.view.x, y: this.view.y },
+      };
+      svg.setPointerCapture(event.pointerId);
+    });
+
+    svg.addEventListener("pointermove", (event: PointerEvent) => {
+      const gesture = this.gesture;
+      if (!gesture || gesture.pointerId !== event.pointerId) return;
+      const dx = event.clientX - gesture.startX;
+      const dy = event.clientY - gesture.startY;
+      if (!gesture.moved) {
+        if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+        gesture.moved = true;
+        this.options?.hoverCards.clear();
+        svg.addClass("is-dragging");
+        if (gesture.node) this.sim.alphaTarget(0.25).restart();
+      }
+      if (gesture.node) {
+        const rect = svg.getBoundingClientRect();
+        gesture.node.fx = (event.clientX - rect.left - this.view.x) / this.view.k;
+        gesture.node.fy = (event.clientY - rect.top - this.view.y) / this.view.k;
+      } else {
+        this.view = { ...this.view, x: gesture.origin.x + dx, y: gesture.origin.y + dy };
+        this.placed = true;
+        this.userMoved = true;
+        this.applyView();
+      }
+    });
+
+    const end = (event: PointerEvent, cancelled: boolean): void => {
+      const gesture = this.gesture;
+      if (!gesture || gesture.pointerId !== event.pointerId) return;
+      this.gesture = null;
+      svg.removeClass("is-dragging");
+      if (gesture.node && gesture.moved) {
+        this.pinned.add(gesture.node.id);
+        this.nodeEls.get(gesture.node.id)?.addClass("wf-gnode-pinned");
+        this.sim.alphaTarget(0);
+      } else if (gesture.node && !cancelled) {
+        this.activate(gesture.node);
+      }
+    };
+    svg.addEventListener("pointerup", (event: PointerEvent) => end(event, false));
+    svg.addEventListener("pointercancel", (event: PointerEvent) => end(event, true));
+  }
+
+  private activate(node: SimNode): void {
+    const options = this.options;
+    if (!options) return;
+    options.hoverCards.clear();
+    const { ticket, map } = node.data;
+    if (ticket) {
+      if (options.selectionMode && ticket.frontier) {
+        options.select(ticket);
+        return;
+      }
+      new TicketModal(options.app, options.plugin, ticket, map).open();
+    } else if (map) {
+      new TicketModal(options.app, options.plugin, null, map).open();
+    }
+  }
+
+  private showMenu(event: MouseEvent, node: SimNode): void {
+    const options = this.options;
+    if (!options) return;
+    const { plugin } = options;
+    const { ticket, map, repo, number } = node.data;
+    const issue = ticket ? ticket.issue : map?.issue;
+    if (!issue) return;
+    const guarded = (action: () => void, overrideLabel?: string): void => {
+      if (ticket?.frontier) void plugin.guardedAction(repo, number, action, overrideLabel);
+      else action();
+    };
+
+    const menu = new Menu();
+    menu.addItem((item) =>
+      item
+        .setTitle("Copy /wayfinder command")
+        .setIcon("copy")
+        .onClick(() => guarded(() => plugin.copyCommand(issue.html_url), "Copy anyway")),
+    );
+    menu.addItem((item) =>
+      item
+        .setTitle("Open on GitHub")
+        .setIcon("external-link")
+        .onClick(() =>
+          guarded(() => {
+            window.open(issue.html_url, "_blank");
+          }, "Open anyway"),
+        ),
+    );
+    if (this.pinned.size > 0) menu.addSeparator();
+    if (this.pinned.has(node.id)) {
+      menu.addItem((item) => item.setTitle("Unpin").setIcon("pin-off").onClick(() => this.unpin([node.id])));
+    }
+    if (this.pinned.size > 0) {
+      menu.addItem((item) =>
+        item.setTitle("Unpin all").setIcon("pin-off").onClick(() => this.unpin([...this.pinned])),
+      );
+    }
+    menu.showAtMouseEvent(event);
+  }
+
+  private unpin(ids: string[]): void {
+    const singleMap = [...this.simNodes.values()].filter((node) => node.data.kind === "map").length === 1;
+    for (const id of ids) {
+      this.pinned.delete(id);
+      this.nodeEls.get(id)?.removeClass("wf-gnode-pinned");
+      const node = this.simNodes.get(id);
+      if (!node) continue;
+      const centred = node.data.kind === "map" && singleMap;
+      node.fx = centred ? 0 : null;
+      node.fy = centred ? 0 : null;
+    }
+    this.sim.alpha(0.4).restart();
+  }
+}
+
+function edgeClass(link: GraphLink, nodes: Map<string, SimNode>): string {
+  const source = nodes.get(link.source)?.data;
+  const target = nodes.get(link.target)?.data;
+  const classes = ["wf-gedge"];
+  if (link.kind === "root") {
+    classes.push("wf-gedge-root");
+  } else if (source && !source.closed) {
+    classes.push("wf-gedge-blocking");
+  }
+  if (target?.ticket?.frontier) classes.push("wf-gedge-frontier");
+  else if (source?.closed && target?.closed) classes.push("wf-gedge-closed");
+  else classes.push("wf-gedge-open");
+  return classes.join(" ");
+}
+
+function svgEl<K extends keyof SVGElementTagNameMap>(
+  parent: Element,
+  tag: K,
+  cls: string,
+): SVGElementTagNameMap[K] {
+  const el = document.createElementNS(SVG_NS, tag);
+  el.setAttribute("class", cls);
+  parent.appendChild(el);
+  return el;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function jitter(spread: number): number {
+  return (Math.random() - 0.5) * spread;
+}
+
+function round(value: number | undefined): number {
+  return Math.round((value ?? 0) * 10) / 10;
+}

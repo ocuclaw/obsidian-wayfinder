@@ -1,6 +1,11 @@
 import { issueKey, type Model, type Ticket } from "./model";
 
-export type ViewMode = "tree" | "list" | "hybrid";
+export type ViewMode = "graph" | "tree" | "list" | "hybrid";
+
+/** Modes that draw the force-directed graph (hybrid = graph + actionability list). */
+export function isGraphMode(mode: ViewMode): boolean {
+  return mode === "graph" || mode === "hybrid";
+}
 
 export interface ViewFilters {
   selectedMapKey: string | null;
@@ -19,7 +24,9 @@ export interface ActionabilityGroup {
 }
 
 export function parseViewMode(value: string | null): ViewMode | null {
-  return value === "tree" || value === "list" || value === "hybrid" ? value : null;
+  return value === "graph" || value === "tree" || value === "list" || value === "hybrid"
+    ? value
+    : null;
 }
 
 export function projectView(model: Model, filters: ViewFilters): ViewProjection {
