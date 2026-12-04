@@ -305,9 +305,9 @@ export class WayfinderView extends ItemView {
     if (model.fetchedAt === 0) return "";
     const age = Date.now() - model.fetchedAt;
     const staleAfter = Math.max(0.5, this.plugin.settings.pollIntervalMinutes) * 3 * 60_000;
-    const when = this.plugin.syncing
-      ? "syncing…"
-      : `synced ${relativeTime(model.fetchedAt)}${age > staleAfter ? " (stale)" : ""}`;
+    // Keep the timestamp while a sync runs (the refresh icon spins instead): swapping in a
+    // shorter "syncing…" changed the toolbar's width and made its right half re-wrap.
+    const when = `synced ${relativeTime(model.fetchedAt)}${age > staleAfter ? " (stale)" : ""}`;
     const repoCount = this.configuredRepos.length;
     const prefix = repoCount > 1 ? `${shownCount}/${repoCount} repos · ` : "";
     return `${prefix}${model.totalIssues} issues · ${model.totalOpen} open · ${when}`;
@@ -316,6 +316,9 @@ export class WayfinderView extends ItemView {
   private updateSyncStatus(): void {
     const el = this.contentEl.querySelector(".wf-sync-status");
     if (el instanceof HTMLElement) el.setText(this.syncStatusText());
+    this.contentEl
+      .querySelector(".wf-refresh-now")
+      ?.toggleClass("is-syncing", this.plugin.syncing);
   }
 
   private scheduleEdges(): void {
@@ -559,6 +562,7 @@ export class WayfinderView extends ItemView {
         this.setIncompleteTicketsOnly(onlyIncomplete),
       toggleRepo: (repo: string) => this.toggleRepo(repo),
       showAllRepos: () => this.showAllRepos(),
+      syncing: this.plugin.syncing,
       refresh: () => void this.plugin.sync(true),
     };
   }

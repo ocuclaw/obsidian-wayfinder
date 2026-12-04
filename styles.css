@@ -70,6 +70,7 @@ body.theme-light .wayfinder-view {
   margin-left: auto; display: inline-flex; align-items: center; gap: 0.5rem;
   font-size: 0.75em; color: var(--text-faint);
 }
+.wf-refresh-now.is-syncing { color: var(--text-accent); }
 .wf-refresh {
   display: inline-flex; align-items: center; padding: 0.25rem 0.4rem;
   background: transparent; border: 1px solid var(--background-modifier-border);
@@ -312,6 +313,8 @@ body.theme-light .wayfinder-view {
 }
 .wf-notice-btn:hover { background: var(--background-modifier-active-hover); }
 @media (prefers-reduced-motion: no-preference) {
+  .wf-refresh-now.is-syncing svg { animation: wf-spin 1s linear infinite; }
+  @keyframes wf-spin { to { transform: rotate(360deg); } }
   .wf-frontier { animation: wf-breathe 2.6s ease-in-out infinite; }
   @keyframes wf-breathe {
     0%, 100% { box-shadow: 0 0 0 1px var(--tc), 0 0 9px color-mix(in srgb, var(--tc) 30%, transparent); }

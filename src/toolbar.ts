@@ -21,6 +21,7 @@ export interface ToolbarControls {
   showCompletedMaps: boolean;
   incompleteTicketsOnly: boolean;
   repos: { repo: string; shown: boolean }[];
+  syncing: boolean;
   toggleSelectionMode: () => void;
   toggleAnimate: () => void;
   toggleAllMaps: (anyExpanded: boolean) => void;
@@ -81,7 +82,7 @@ export function renderToolbar(
   if (!Platform.isMobile) renderDesktopControls(right, controls);
 
   const refresh = right.createEl("button", {
-    cls: "wf-refresh",
+    cls: `wf-refresh wf-refresh-now${controls.syncing ? " is-syncing" : ""}`,
     attr: { "aria-label": "Refresh now" },
   });
   setIcon(refresh, "refresh-cw");
