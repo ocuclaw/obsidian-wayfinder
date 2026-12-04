@@ -418,6 +418,8 @@ body:not(.is-mobile) .wf-tally-right { margin-left: 0; }
   stroke: color-mix(in srgb, var(--tc) 60%, transparent); stroke-width: 1.2; stroke-dasharray: 2 2;
 }
 .wf-gnode-pinned .wf-gnode-dot { stroke: var(--text-muted); }
+/* claimed (assigned) open ticket: a user glyph on the dot */
+.wf-gnode-claimed { color: var(--background-primary); stroke-width: 2.5; pointer-events: none; }
 .wf-gnode-sel { fill: none; stroke: var(--interactive-accent); stroke-width: 2.5; }
 .wf-gnode-pulse { fill: none; stroke: var(--tc); stroke-width: 2; opacity: 0; }
 @media (prefers-reduced-motion: no-preference) {

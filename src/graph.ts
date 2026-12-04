@@ -5,7 +5,7 @@
  * its DOM on every data change, so node positions, pins and the viewport are
  * kept here and re-applied on each mount.
  */
-import { Menu, Platform, type App } from "obsidian";
+import { Menu, Platform, getIcon, type App } from "obsidian";
 import {
   forceLink,
   forceManyBody,
@@ -408,6 +408,20 @@ export class GraphCanvas {
     if (selected) svgEl(g, "circle", "wf-gnode-sel").setAttr("r", String(node.r + 6));
     if (options.changed(data)) svgEl(g, "circle", "wf-gnode-pulse").setAttr("r", String(node.r + 2));
     svgEl(g, "circle", "wf-gnode-dot").setAttr("r", String(node.r));
+    if (ticket && !data.closed && ticket.issue.assignees.length > 0) {
+      const icon = getIcon("user");
+      if (icon) {
+        const size = node.r * 1.3;
+        // Obsidian's .svg-icon sizes icons via CSS, which would override these attributes.
+        icon.removeClass("svg-icon");
+        icon.addClass("wf-gnode-claimed");
+        icon.setAttr("x", String(-size / 2));
+        icon.setAttr("y", String(-size / 2));
+        icon.setAttr("width", String(size));
+        icon.setAttr("height", String(size));
+        g.appendChild(icon);
+      }
+    }
 
     const label = svgEl(g, "text", "wf-gnode-label");
     if (data.kind === "map") {
