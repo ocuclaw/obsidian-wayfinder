@@ -1,5 +1,5 @@
 import { renderTicketCard, type TicketCardOptions } from "./cards";
-import type { MapTree } from "./model";
+import { issueKey, type MapTree } from "./model";
 import { groupTicketsByActionability } from "./view-state";
 
 /** Compact mode: full-width rows grouped by actionability. */
@@ -16,7 +16,10 @@ export function renderList(
     heading.createSpan({ text: group.label });
     heading.createSpan({ cls: "wf-group-count", text: String(group.tickets.length) });
     for (const ticket of group.tickets) {
-      renderTicketCard(list, ticket, map, { ...cardOptions, asRow: true });
+      const card = renderTicketCard(list, ticket, map, { ...cardOptions, asRow: true });
+      // Scroll anchor for re-renders; includes the group so a card that moved
+      // (takeable → claimed) isn't used as the anchor.
+      card.dataset.anchor = `${group.label}:${issueKey(ticket.repo, ticket.issue.number)}`;
     }
   }
 }

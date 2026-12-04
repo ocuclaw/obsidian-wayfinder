@@ -62,12 +62,23 @@ export function buildGraph(maps: MapTree[], orphans: Ticket[]): GraphData {
 }
 
 /**
- * Identity of the graph's shape. A change here means the layout should
- * resettle; anything else (frontier, assignee, title) only restyles nodes.
- * Closing or reopening a ticket counts, because it changes the node's size.
+ * Identity of the graph's shape, including node sizes: closing or reopening a
+ * ticket counts, because it changes the node's radius. Anything else (frontier,
+ * assignee, title) only restyles nodes.
  */
 export function structureKey(graph: GraphData): string {
   const nodes = graph.nodes.map((node) => `${node.id}:${node.closed ? 1 : 0}`).sort();
+  const links = graph.links.map((link) => link.id).sort();
+  return `${nodes.join(",")}|${links.join(",")}`;
+}
+
+/**
+ * Which nodes and links exist, ignoring their size. A change here (a ticket or
+ * dependency added or removed) re-settles the layout; a change only in
+ * structureKey (a ticket closed or reopened) just nudges it.
+ */
+export function topologyKey(graph: GraphData): string {
+  const nodes = graph.nodes.map((node) => node.id).sort();
   const links = graph.links.map((link) => link.id).sort();
   return `${nodes.join(",")}|${links.join(",")}`;
 }

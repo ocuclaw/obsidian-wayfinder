@@ -16,7 +16,14 @@ import {
   type SimulationLinkDatum,
   type SimulationNodeDatum,
 } from "d3-force";
-import { buildGraph, structureKey, type GraphData, type GraphLink, type GraphNode } from "./graph-model";
+import {
+  buildGraph,
+  structureKey,
+  topologyKey,
+  type GraphData,
+  type GraphLink,
+  type GraphNode,
+} from "./graph-model";
 import type { HoverCards } from "./hover";
 import type WayfinderPlugin from "./main";
 import { TicketModal } from "./modal";
@@ -172,12 +179,19 @@ export class GraphCanvas {
   /** User panned/zoomed since the last fit — don't auto-refit on resize. */
   private userMoved = false;
   private lastKey: string | null = null;
+  private lastTopology: string | null = null;
   private lastMapIds = "";
+  /** Host size at the last resize notification — re-fit only when it really changes. */
+  private lastSize = { width: -1, height: -1 };
 
   private host: HTMLElement | null = null;
   private svg: SVGSVGElement | null = null;
   private viewport: SVGGElement | null = null;
   private nodeEls = new Map<string, SVGGElement>();
+  /** Markup each node element was built with; unchanged nodes are kept across mounts. */
+  private nodeSigs = new Map<string, string>();
+  private edgesGroup: SVGGElement | null = null;
+  private nodesGroup: SVGGElement | null = null;
   private edgeEls: { link: SimLink; el: SVGLineElement }[] = [];
   private links: SimLink[] = [];
   private resizeObserver: ResizeObserver | null = null;
@@ -193,13 +207,22 @@ export class GraphCanvas {
       .filter((node) => node.kind === "map")
       .map((node) => node.id)
       .join(",");
+    const topology = topologyKey(graph);
     const firstLayout = this.lastKey === null || mapIds !== this.lastMapIds;
-    const resettle = !firstLayout && key !== this.lastKey;
+    // Tickets or dependencies added/removed: re-settle. Only sizes changed (a ticket
+    // closed or reopened): nudge, so the rest of the graph stays where it is.
+    const reshaped = !firstLayout && topology !== this.lastTopology;
+    const resized = !firstLayout && !reshaped && key !== this.lastKey;
     this.lastKey = key;
+    this.lastTopology = topology;
     this.lastMapIds = mapIds;
 
     this.reconcile(graph);
-    this.buildDom(host, graph);
+    // Same host still on screen: update in place so unchanged nodes keep their
+    // running CSS animations and the view doesn't flash or re-fit.
+    if (host !== this.host || !this.svg?.isConnected) this.buildScaffold(host);
+    this.updateDom(graph);
+    this.draw();
     if (options.animate) this.startWaves();
     else {
       this.stopWaves();
@@ -213,10 +236,10 @@ export class GraphCanvas {
       for (let i = 0; i < 160; i++) this.sim.tick();
       this.fit();
       this.sim.restart();
-    } else if (resettle) {
-      this.sim.alpha(0.5).restart();
-    } else {
-      this.draw();
+    } else if (reshaped) {
+      this.sim.alpha(0.3).restart();
+    } else if (resized) {
+      this.sim.alpha(0.08).restart();
     }
   }
 
@@ -335,7 +358,8 @@ export class GraphCanvas {
 
   // ── DOM ──────────────────────────────────────────────────────────────────
 
-  private buildDom(host: HTMLElement, graph: GraphData): void {
+  /** A fresh, empty canvas in `host`. */
+  private buildScaffold(host: HTMLElement): void {
     this.resizeObserver?.disconnect();
     this.host = host;
     const svg = document.createElementNS(SVG_NS, "svg");
@@ -344,34 +368,91 @@ export class GraphCanvas {
     this.svg = svg;
     const viewport = svgEl(svg, "g", "wf-graph-viewport");
     this.viewport = viewport;
-    const edges = svgEl(viewport, "g", "wf-graph-edges");
-    const nodes = svgEl(viewport, "g", "wf-graph-nodes");
+    this.edgesGroup = svgEl(viewport, "g", "wf-graph-edges");
+    this.nodesGroup = svgEl(viewport, "g", "wf-graph-nodes");
+    this.nodeEls = new Map();
+    this.nodeSigs = new Map();
 
+    this.registerGestures(svg);
+    this.applyView();
+    // A new observer always reports once; only an actual size change re-fits.
+    this.resizeObserver = new ResizeObserver((entries) => {
+      const box = entries[entries.length - 1]?.contentRect;
+      if (!box) return;
+      const sameSize = box.width === this.lastSize.width && box.height === this.lastSize.height;
+      this.lastSize = { width: box.width, height: box.height };
+      if (sameSize && this.placed) return;
+      if (!this.placed || !this.userMoved) this.fit();
+    });
+    this.resizeObserver.observe(host);
+  }
+
+  /** Bring the canvas in line with `graph`, replacing only nodes whose markup changed. */
+  private updateDom(graph: GraphData): void {
+    const edges = this.edgesGroup;
+    const nodes = this.nodesGroup;
+    if (!edges || !nodes) return;
     const byId = this.simNodes;
+
+    // Edges carry no animation state: rebuild them outright.
+    edges.replaceChildren();
     this.edgeEls = this.links.map((link) => {
       const el = svgEl(edges, "line", edgeClass(link.data, byId));
       return { link, el };
     });
 
-    this.nodeEls = new Map();
+    const nextEls = new Map<string, SVGGElement>();
+    const nextSigs = new Map<string, string>();
     // Draw maps last so hubs sit on top of their spokes.
     const order = [...graph.nodes].sort(
       (a, b) => Number(a.kind === "map") - Number(b.kind === "map") || Number(b.closed) - Number(a.closed),
     );
     for (const data of order) {
       const node = byId.get(data.id);
-      if (node) this.nodeEls.set(data.id, this.buildNode(nodes, node));
+      if (!node) continue;
+      const fresh = this.buildNode(node);
+      const sig = fresh.outerHTML;
+      const existing = this.nodeEls.get(data.id);
+      let el: SVGGElement;
+      if (existing && this.nodeSigs.get(data.id) === sig) {
+        el = existing;
+      } else {
+        if (existing) existing.replaceWith(fresh);
+        else if (data.kind === "map") nodes.appendChild(fresh);
+        else nodes.insertBefore(fresh, nodes.querySelector(":scope > .wf-gnode-map"));
+        this.attachNodeHandlers(fresh, node);
+        el = fresh;
+      }
+      el.toggleClass("wf-gnode-pinned", this.pinned.has(data.id));
+      this.addPulse(el, node);
+      nextEls.set(data.id, el);
+      nextSigs.set(data.id, sig);
     }
-
-    this.registerGestures(svg);
-    this.applyView();
-    this.resizeObserver = new ResizeObserver(() => {
-      if (!this.placed || !this.userMoved) this.fit();
-    });
-    this.resizeObserver.observe(host);
+    for (const [id, el] of this.nodeEls) if (!nextEls.has(id)) el.remove();
+    this.nodeEls = nextEls;
+    this.nodeSigs = nextSigs;
+    this.options?.hoverCards.clearIfDetached();
   }
 
-  private buildNode(parent: SVGGElement, node: SimNode): SVGGElement {
+  /** Restart a node's pulse ring when it changed since the last render. */
+  private addPulse(el: SVGGElement, node: SimNode): void {
+    const options = this.options!;
+    const ticket = node.data.ticket;
+    // A claim also bumps updated_at, so it gets the green claim pulse instead of the generic one.
+    const claimed = !!ticket && options.claimedSinceLastRender(ticket);
+    if (!claimed && !options.changed(node.data)) return;
+    el.querySelector(":scope > .wf-gnode-pulse")?.remove();
+    const pulse = document.createElementNS(SVG_NS, "circle");
+    pulse.setAttribute("class", claimed ? "wf-gnode-pulse wf-gnode-pulse-claimed" : "wf-gnode-pulse");
+    pulse.setAttribute("r", String(node.r + 2));
+    el.insertBefore(pulse, el.querySelector(":scope > .wf-gnode-dot"));
+  }
+
+  /**
+   * A node's markup, without event handlers, pin state or pulse: those are applied
+   * separately so the markup alone says whether an existing element is still current.
+   */
+  private buildNode(node: SimNode): SVGGElement {
     const options = this.options!;
     const data = node.data;
     const ticket = data.ticket;
@@ -383,11 +464,11 @@ export class GraphCanvas {
     if (ticket && !data.closed && (ticket.openBlockers.length > 0 || ticket.unverified)) {
       classes.push("wf-gnode-blocked");
     }
-    if (this.pinned.has(data.id)) classes.push("wf-gnode-pinned");
     const selected = options.selectionMode && ticket?.frontier && options.selected(ticket);
     if (selected) classes.push("wf-gnode-selected");
 
-    const g = svgEl(parent, "g", classes.join(" "));
+    const g = document.createElementNS(SVG_NS, "g");
+    g.setAttribute("class", classes.join(" "));
     g.dataset.id = data.id;
     g.setAttr("tabindex", "0");
     g.setAttr("role", "button");
@@ -408,12 +489,6 @@ export class GraphCanvas {
       svgEl(g, "circle", "wf-gnode-halo").setAttr("r", String(node.r + 3));
     }
     if (selected) svgEl(g, "circle", "wf-gnode-sel").setAttr("r", String(node.r + 6));
-    // A claim also bumps updated_at, so it gets the green claim pulse instead of the generic one.
-    if (ticket && options.claimedSinceLastRender(ticket)) {
-      svgEl(g, "circle", "wf-gnode-pulse wf-gnode-pulse-claimed").setAttr("r", String(node.r + 2));
-    } else if (options.changed(data)) {
-      svgEl(g, "circle", "wf-gnode-pulse").setAttr("r", String(node.r + 2));
-    }
     svgEl(g, "circle", "wf-gnode-dot").setAttr("r", String(node.r));
     if (ticket && !data.closed && ticket.issue.assignees.length > 0) {
       const icon = getIcon("user");
@@ -441,8 +516,18 @@ export class GraphCanvas {
       label.setAttr("dy", "0.35em");
     }
 
+    return g;
+  }
+
+  private attachNodeHandlers(g: SVGGElement, node: SimNode): void {
+    const options = this.options!;
     if (!Platform.isMobile) {
-      options.hoverCards.attach(g, ticket, data.map, HOVER_CTA);
+      // Live lookup: a kept element must show the latest data, not what it was built with.
+      options.hoverCards.attachLive(
+        g,
+        () => ({ ticket: node.data.ticket ?? null, map: node.data.map ?? null }),
+        HOVER_CTA,
+      );
     }
     g.addEventListener("keydown", (event: KeyboardEvent) => {
       if (event.key !== "Enter" && event.key !== " ") return;
@@ -455,7 +540,6 @@ export class GraphCanvas {
       options.hoverCards.clear();
       this.showMenu(event, node);
     });
-    return g;
   }
 
   /** Visual-only "liquid" offset: slow travelling waves; the simulation never sees it. */

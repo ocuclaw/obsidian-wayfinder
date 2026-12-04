@@ -3,19 +3,41 @@ import { blockerLabel, descriptionOf, type MapTree, type Ticket } from "./model"
 
 export class HoverCards {
   private card: HTMLElement | null = null;
+  /** The element the open card belongs to. */
+  private owner: Element | null = null;
 
   clear(): void {
     this.card?.remove();
     this.card = null;
+    this.owner = null;
+  }
+
+  /** Close the card if a re-render removed the element it belongs to. */
+  clearIfDetached(): void {
+    if (this.owner && !this.owner.isConnected) this.clear();
   }
 
   /** `cta` overrides the footer hint (the graph has no inline card buttons). */
   attach(el: Element, ticket: Ticket | null, map: MapTree | null, cta?: string): void {
+    this.attachLive(el, () => ({ ticket, map }), cta);
+  }
+
+  /**
+   * Like attach, but reads the ticket/map when the card opens — for elements that
+   * outlive a re-render (graph nodes) and must not show the data they were built with.
+   */
+  attachLive(
+    el: Element,
+    source: () => { ticket: Ticket | null; map: MapTree | null },
+    cta?: string,
+  ): void {
     if (Platform.isMobile) return;
     el.addEventListener("mouseenter", () => {
       this.clear();
+      const { ticket, map } = source();
       const card = document.body.createDiv({ cls: "wf-hovercard" });
       this.card = card;
+      this.owner = el;
 
       const issue = ticket ? ticket.issue : map?.issue;
       if (!issue) return;

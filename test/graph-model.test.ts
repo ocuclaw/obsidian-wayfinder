@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildGraph, structureKey } from "../src/graph-model";
+import { buildGraph, structureKey, topologyKey } from "../src/graph-model";
 import type { MapTree, RawIssue, Ticket } from "../src/model";
 
 const REPO = "owner/repo";
@@ -113,4 +113,16 @@ test("structureKey changes on close or new ticket, not on frontier or assignee",
   assert.notEqual(structureKey(buildGraph([map(1, closed)], [])), key);
 
   assert.notEqual(structureKey(buildGraph([map(1, [...base(), ticket(12)])], [])), key);
+});
+
+test("topologyKey ignores close/reopen but changes on new ticket or dependency", () => {
+  const base = () => [ticket(10), ticket(11)];
+  const key = topologyKey(buildGraph([map(1, base())], []));
+
+  const closed = base();
+  closed[0].issue.state = "closed";
+  assert.equal(topologyKey(buildGraph([map(1, closed)], [])), key);
+
+  assert.notEqual(topologyKey(buildGraph([map(1, [...base(), ticket(12)])], [])), key);
+  assert.notEqual(topologyKey(buildGraph([map(1, [ticket(10), ticket(11, [10])])], [])), key);
 });

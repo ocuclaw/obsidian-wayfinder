@@ -115,6 +115,11 @@ export class WayfinderView extends ItemView {
   private edgeRaf = 0;
   /** updated_at per issue as of the previous render — drives change flashes. */
   private prevUpdated: Map<string, string> | null = null;
+  /**
+   * The graph canvas (graph mode) or canvas + sidebar split (hybrid), kept in the DOM
+   * across data re-renders so the canvas updates in place instead of being rebuilt.
+   */
+  private graphArea: HTMLElement | null = null;
   /** Takeable (frontier) tickets as of the previous render — drives claim pulses. */
   private prevFrontier: Set<string> | null = null;
 
@@ -360,12 +365,16 @@ export class WayfinderView extends ItemView {
     // Ticket selection is not available on graph nodes.
     if (graphMode) this.selectionMode = false;
     this.lastRenderKey = this.snapshotKey();
-    root.empty();
+    // Everything is rebuilt except a graph area of the same mode, which stays put.
+    const keptArea =
+      graphMode && this.graphArea?.dataset.mode === this.mode ? this.graphArea : null;
+    for (const child of Array.from(root.childNodes)) if (child !== keptArea) child.remove();
+    this.graphArea = keptArea;
     root.addClass("wayfinder-view");
     root.classList.toggle("wf-selecting", this.selectionMode);
     root.classList.toggle("wf-graph-mode", graphMode);
     root.classList.toggle("wf-graph-still", graphMode && !this.graphAnimate);
-    this.hoverCards.clear();
+    this.hoverCards.clearIfDetached();
     this.resizeObserver?.disconnect();
     this.resizeObserver = new ResizeObserver(() => {
       this.scheduleEdges();
@@ -376,6 +385,7 @@ export class WayfinderView extends ItemView {
     const configuredRepos = this.configuredRepos;
     const configuredSnapshots = configuredRepos.filter((repo) => this.plugin.snapshots[repo]);
     if (configuredSnapshots.length === 0) {
+      this.dropGraphArea();
       const empty = root.createDiv({ cls: "wf-empty" });
       if (this.plugin.syncing) {
         empty.setText("Syncing…");
@@ -395,6 +405,7 @@ export class WayfinderView extends ItemView {
     }
 
     if (configuredRepos.length > 0 && this.shownRepos.length === 0) {
+      this.dropGraphArea();
       const model = mergeModels([]);
       renderToolbar(root, model, this.toolbarControls(model));
       root.createDiv({
@@ -485,8 +496,14 @@ export class WayfinderView extends ItemView {
 
   // ── graph ────────────────────────────────────────────────────────────────
 
+  private dropGraphArea(): void {
+    this.graphArea?.remove();
+    this.graphArea = null;
+  }
+
   private renderGraph(root: HTMLElement, model: Model, sideScrollTop: number): void {
     if (model.maps.length === 0 && model.orphans.length === 0) {
+      this.dropGraphArea();
       root.createDiv({
         cls: "wf-empty",
         text: this.showCompletedMaps
@@ -495,18 +512,38 @@ export class WayfinderView extends ItemView {
       });
       return;
     }
-    let host: HTMLElement;
-    if (this.mode === "hybrid") {
-      const split = root.createDiv({ cls: "wf-graph-hybrid" });
-      host = split.createDiv({ cls: "wf-graph-host" });
-      const side = split.createDiv({ cls: "wf-graph-side" });
+    const hybrid = this.mode === "hybrid";
+    let area = this.graphArea;
+    if (area) {
+      // The toolbar and notices were rebuilt after the kept area; move them back above it.
+      while (area.nextSibling) root.insertBefore(area.nextSibling, area);
+    } else {
+      area = root.createDiv({ cls: hybrid ? "wf-graph-hybrid" : "wf-graph-host" });
+      area.dataset.mode = this.mode;
+      if (hybrid) {
+        area.createDiv({ cls: "wf-graph-host" });
+        area.createDiv({ cls: "wf-graph-side" });
+      }
+      this.graphArea = area;
+    }
+    const host = hybrid ? area.querySelector<HTMLElement>(":scope > .wf-graph-host")! : area;
+    if (hybrid) {
+      const side = area.querySelector<HTMLElement>(":scope > .wf-graph-side")!;
+      // A kept sidebar holds its own scroll position; a new one restores the last one.
+      const anchor = side.scrollTop > 0 ? scrollAnchor(side) : null;
+      const freshSide = !side.hasChildNodes();
+      side.empty();
+      this.hoverCards.clearIfDetached();
       for (const map of model.maps) {
-        side.createDiv({ cls: "wf-pane-heading", text: `#${map.issue.number} ${map.issue.title}` });
+        const heading = side.createDiv({
+          cls: "wf-pane-heading",
+          text: `#${map.issue.number} ${map.issue.title}`,
+        });
+        heading.dataset.anchor = `map:${issueKey(map.repo, map.issue.number)}`;
         renderList(side, map, this.ticketCardOptions());
       }
-      side.scrollTop = sideScrollTop;
-    } else {
-      host = root.createDiv({ cls: "wf-graph-host" });
+      if (anchor) restoreScrollAnchor(side, anchor);
+      else if (freshSide) side.scrollTop = sideScrollTop;
     }
     this.graph.mount(host, model.maps, model.orphans, {
       app: this.app,
@@ -893,4 +930,36 @@ function storedBoolean(key: string, fallback: boolean): boolean {
   if (value === "true") return true;
   if (value === "false") return false;
   return fallback;
+}
+
+interface ScrollAnchor {
+  /** Candidate anchors in the order they appeared, each with its offset from the top. */
+  candidates: { key: string; offset: number }[];
+}
+
+/**
+ * The first few `[data-anchor]` elements visible at the top of `scroller`, so a re-render
+ * can keep them where they were instead of restoring a raw pixel offset (which shifts
+ * when cards above regroup). Several candidates, because the first may itself move.
+ */
+function scrollAnchor(scroller: HTMLElement): ScrollAnchor {
+  const top = scroller.getBoundingClientRect().top;
+  const candidates: { key: string; offset: number }[] = [];
+  for (const el of Array.from(scroller.querySelectorAll<HTMLElement>("[data-anchor]"))) {
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom <= top) continue;
+    candidates.push({ key: el.dataset.anchor ?? "", offset: rect.top - top });
+    if (candidates.length >= 8) break;
+  }
+  return { candidates };
+}
+
+function restoreScrollAnchor(scroller: HTMLElement, anchor: ScrollAnchor): void {
+  const top = scroller.getBoundingClientRect().top;
+  for (const { key, offset } of anchor.candidates) {
+    const el = scroller.querySelector<HTMLElement>(`[data-anchor="${CSS.escape(key)}"]`);
+    if (!el) continue;
+    scroller.scrollTop += el.getBoundingClientRect().top - top - offset;
+    return;
+  }
 }
