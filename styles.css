@@ -393,6 +393,11 @@ body:not(.is-mobile) .wf-tally-right { margin-left: 0; }
   font-size: 10px; font-family: var(--font-monospace); fill: var(--text-muted);
   pointer-events: none;
 }
+/* Chrome snaps axis-aligned text to whole pixels vertically, so during the sub-pixel
+   wave motion labels jumped while their dots glided. A rotation just past Skia's
+   axis-aligned tolerance (and far below visible) lifts the snap. Only while waving:
+   unsnapped text costs more to raster. */
+.wf-graph-svg.is-waving .wf-gnode-label { transform: rotate(0.05deg); }
 .wf-gnode-map .wf-gnode-label {
   font-family: var(--font-interface); font-size: 11px; font-weight: 600; fill: var(--text-normal);
 }
