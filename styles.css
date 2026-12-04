@@ -422,6 +422,7 @@ body:not(.is-mobile) .wf-tally-right { margin-left: 0; }
 .wf-gnode-claimed { color: var(--background-primary); stroke-width: 2.5; pointer-events: none; }
 .wf-gnode-sel { fill: none; stroke: var(--interactive-accent); stroke-width: 2.5; }
 .wf-gnode-pulse { fill: none; stroke: var(--tc); stroke-width: 2; opacity: 0; }
+.wf-gnode-pulse-claimed { stroke: var(--wf-grilling); }
 @media (prefers-reduced-motion: no-preference) {
   .wf-gnode-frontier .wf-gnode-halo { animation: wf-gbreathe 2.6s ease-in-out infinite; }
   @keyframes wf-gbreathe {

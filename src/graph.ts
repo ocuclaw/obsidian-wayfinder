@@ -144,6 +144,8 @@ export interface GraphMountOptions {
   animate: boolean;
   selected(ticket: Ticket): boolean;
   changed(node: GraphNode): boolean;
+  /** Takeable at the previous render, claimed now. */
+  claimedSinceLastRender(ticket: Ticket): boolean;
   select(ticket: Ticket): void;
 }
 
@@ -406,7 +408,12 @@ export class GraphCanvas {
       svgEl(g, "circle", "wf-gnode-halo").setAttr("r", String(node.r + 3));
     }
     if (selected) svgEl(g, "circle", "wf-gnode-sel").setAttr("r", String(node.r + 6));
-    if (options.changed(data)) svgEl(g, "circle", "wf-gnode-pulse").setAttr("r", String(node.r + 2));
+    // A claim also bumps updated_at, so it gets the green claim pulse instead of the generic one.
+    if (ticket && options.claimedSinceLastRender(ticket)) {
+      svgEl(g, "circle", "wf-gnode-pulse wf-gnode-pulse-claimed").setAttr("r", String(node.r + 2));
+    } else if (options.changed(data)) {
+      svgEl(g, "circle", "wf-gnode-pulse").setAttr("r", String(node.r + 2));
+    }
     svgEl(g, "circle", "wf-gnode-dot").setAttr("r", String(node.r));
     if (ticket && !data.closed && ticket.issue.assignees.length > 0) {
       const icon = getIcon("user");
