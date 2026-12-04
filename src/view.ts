@@ -49,9 +49,9 @@ export class WayfinderView extends ItemView {
     return stored ?? "tree";
   }
 
-  /** Per-device: graph wave motion and glow animations (on unless explicitly disabled). */
+  /** Per-device: graph wave motion and glow animations (off unless explicitly enabled). */
   private get graphAnimate(): boolean {
-    return window.localStorage.getItem(GRAPH_ANIMATE_KEY) !== "false";
+    return window.localStorage.getItem(GRAPH_ANIMATE_KEY) === "true";
   }
 
   private get graphMode(): boolean {
