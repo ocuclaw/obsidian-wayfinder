@@ -77,7 +77,9 @@ export function renderToolbar(
   }
 
   const right = bar.createDiv({ cls: "wf-tally-right" });
-  right.createSpan({ cls: "wf-sync-status", text: controls.syncStatusText });
+  if (Platform.isMobile) {
+    right.createSpan({ cls: "wf-sync-status", text: controls.syncStatusText });
+  }
   if (controls.repos.length >= 2) renderRepoFilter(right, controls);
   if (!Platform.isMobile) renderDesktopControls(right, controls);
 
@@ -87,6 +89,9 @@ export function renderToolbar(
   });
   setIcon(refresh, "refresh-cw");
   refresh.addEventListener("click", controls.refresh);
+  if (!Platform.isMobile) {
+    bar.createDiv({ cls: "wf-sync-status wf-sync-row", text: controls.syncStatusText });
+  }
   if (Platform.isMobile) {
     const overflow = right.createEl("button", {
       cls: "wf-refresh",
