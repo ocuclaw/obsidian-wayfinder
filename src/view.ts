@@ -22,6 +22,7 @@ import { isGraphMode, parseViewMode, projectView, type ViewMode } from "./view-s
 export const VIEW_TYPE_WAYFINDER = "wayfinder-maps-view";
 
 const MODE_KEY = "wayfinder-view-mode";
+const GRAPH_ANIMATE_KEY = "wayfinder-graph-animate";
 const ZOOM_KEY = "wayfinder-zoom";
 const HIDDEN_REPOS_KEY = "wayfinder-hidden-repos";
 const SELECTED_MAP_KEY = "wayfinder-selected-map";
@@ -46,6 +47,11 @@ export class WayfinderView extends ItemView {
     const stored = parseViewMode(window.localStorage.getItem(MODE_KEY));
     if (Platform.isMobile) return stored && !isGraphMode(stored) ? stored : "list";
     return stored ?? "tree";
+  }
+
+  /** Per-device: graph wave motion and glow animations (on unless explicitly disabled). */
+  private get graphAnimate(): boolean {
+    return window.localStorage.getItem(GRAPH_ANIMATE_KEY) !== "false";
   }
 
   private get graphMode(): boolean {
@@ -346,11 +352,14 @@ export class WayfinderView extends ItemView {
       const mapKey = scroller.dataset.mapKey;
       if (mapKey) mapScrollLeft.set(mapKey, scroller.scrollLeft);
     }
+    // Ticket selection is not available on graph nodes.
+    if (graphMode) this.selectionMode = false;
     this.lastRenderKey = this.snapshotKey();
     root.empty();
     root.addClass("wayfinder-view");
     root.classList.toggle("wf-selecting", this.selectionMode);
     root.classList.toggle("wf-graph-mode", graphMode);
+    root.classList.toggle("wf-graph-still", graphMode && !this.graphAnimate);
     this.hoverCards.clear();
     this.resizeObserver?.disconnect();
     this.resizeObserver = new ResizeObserver(() => {
@@ -494,6 +503,7 @@ export class WayfinderView extends ItemView {
       plugin: this.plugin,
       hoverCards: this.hoverCards,
       selectionMode: this.selectionMode,
+      animate: this.graphAnimate,
       selected: (ticket) => this.selectedIssues.has(issueKey(ticket.repo, ticket.issue.number)),
       changed: (node) => {
         const issue = node.ticket ? node.ticket.issue : node.map?.issue;
@@ -528,6 +538,7 @@ export class WayfinderView extends ItemView {
       selectionMode: this.selectionMode,
       mode: this.mode,
       graphMode: this.graphMode,
+      animate: this.graphAnimate,
       zoom: this.zoom,
       anyExpanded,
       mapChoices: this.mapChoices(model),
@@ -536,6 +547,7 @@ export class WayfinderView extends ItemView {
       incompleteTicketsOnly: this.incompleteTicketsOnly,
       repos: this.configuredRepos.map((repo) => ({ repo, shown: shown.has(repo) })),
       toggleSelectionMode: () => this.toggleSelectionMode(),
+      toggleAnimate: () => this.toggleGraphAnimate(),
       toggleAllMaps: (expanded: boolean) => this.toggleAllMaps(visibleModel, expanded),
       setZoom: (zoom: number) => (this.graphMode ? this.graph.fit() : this.setZoom(zoom)),
       adjustZoom: (factor: number) =>
@@ -594,6 +606,11 @@ export class WayfinderView extends ItemView {
 
   private setIncompleteTicketsOnly(onlyIncomplete: boolean): void {
     window.localStorage.setItem(INCOMPLETE_TICKETS_ONLY_KEY, String(onlyIncomplete));
+    this.render();
+  }
+
+  private toggleGraphAnimate(): void {
+    window.localStorage.setItem(GRAPH_ANIMATE_KEY, String(!this.graphAnimate));
     this.render();
   }
 

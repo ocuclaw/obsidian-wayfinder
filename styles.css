@@ -420,3 +420,6 @@ body.theme-light .wayfinder-view {
     to { opacity: 0; stroke-width: 14; }
   }
 }
+
+/* Graph animation toggle off: freeze glow, pulse and flag animations. */
+.wf-graph-still .wf-graph-svg * { animation: none !important; }

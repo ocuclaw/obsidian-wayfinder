@@ -13,6 +13,7 @@ export interface ToolbarControls {
   mode: ViewMode;
   /** Graph or hybrid: zoom drives the graph canvas; tree-only controls hide. */
   graphMode: boolean;
+  animate: boolean;
   zoom: number;
   anyExpanded: boolean;
   mapChoices: MapChoice[];
@@ -21,6 +22,7 @@ export interface ToolbarControls {
   incompleteTicketsOnly: boolean;
   repos: { repo: string; shown: boolean }[];
   toggleSelectionMode: () => void;
+  toggleAnimate: () => void;
   toggleAllMaps: (anyExpanded: boolean) => void;
   setZoom: (zoom: number) => void;
   adjustZoom: (factor: number) => void;
@@ -167,16 +169,29 @@ function renderDesktopControls(right: HTMLElement, controls: ToolbarControls): v
     );
   }
 
-  const selectBtn = right.createEl("button", {
-    cls: `wf-refresh wf-select-toggle${controls.selectionMode ? " is-active" : ""}`,
-    attr: {
-      "aria-label": controls.selectionMode ? "Leave ticket selection mode" : "Select tickets",
-      "aria-pressed": String(controls.selectionMode),
-    },
-  });
-  setIcon(selectBtn, "list-checks");
-  selectBtn.createSpan({ text: controls.selectionMode ? "Selecting" : "Select" });
-  selectBtn.addEventListener("click", controls.toggleSelectionMode);
+  // Ticket selection does not work on graph nodes, so graph modes omit it.
+  if (!controls.graphMode) {
+    const selectBtn = right.createEl("button", {
+      cls: `wf-refresh wf-select-toggle${controls.selectionMode ? " is-active" : ""}`,
+      attr: {
+        "aria-label": controls.selectionMode ? "Leave ticket selection mode" : "Select tickets",
+        "aria-pressed": String(controls.selectionMode),
+      },
+    });
+    setIcon(selectBtn, "list-checks");
+    selectBtn.createSpan({ text: controls.selectionMode ? "Selecting" : "Select" });
+    selectBtn.addEventListener("click", controls.toggleSelectionMode);
+  } else {
+    const animBtn = right.createEl("button", {
+      cls: `wf-refresh${controls.animate ? " is-active" : ""}`,
+      attr: {
+        "aria-label": controls.animate ? "Turn graph animation off" : "Turn graph animation on",
+        "aria-pressed": String(controls.animate),
+      },
+    });
+    setIcon(animBtn, "waves");
+    animBtn.addEventListener("click", controls.toggleAnimate);
+  }
 
   if (!controls.graphMode) {
     const foldBtn = right.createEl("button", {

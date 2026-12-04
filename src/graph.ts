@@ -140,6 +140,8 @@ export interface GraphMountOptions {
   plugin: WayfinderPlugin;
   hoverCards: HoverCards;
   selectionMode: boolean;
+  /** Wave motion on/off (CSS glow animations are toggled by the view). */
+  animate: boolean;
   selected(ticket: Ticket): boolean;
   changed(node: GraphNode): boolean;
   select(ticket: Ticket): void;
@@ -196,7 +198,11 @@ export class GraphCanvas {
 
     this.reconcile(graph);
     this.buildDom(host, graph);
-    this.startWaves();
+    if (options.animate) this.startWaves();
+    else {
+      this.stopWaves();
+      this.waveTime = 0;
+    }
 
     if (firstLayout) {
       // Pre-settle so the first paint is already close to its final shape,
@@ -433,6 +439,7 @@ export class GraphCanvas {
 
   /** Visual-only "liquid" offset: slow travelling waves; the simulation never sees it. */
   private wobble(node: SimNode): [number, number] {
+    if (this.waveFrame === null) return [0, 0];
     const x = node.x ?? 0;
     const y = node.y ?? 0;
     const t = this.waveTime;
