@@ -175,7 +175,15 @@ export class GraphCanvas {
   private simNodes = new Map<string, SimNode>();
   private waveTime = 0;
   private waveFrame: number | null = null;
+  /** Tickets the user dragged into place. Map hubs are never in here: see mapAnchors. */
   private pinned = new Set<string>();
+  /**
+   * Where each map hub is held. Hubs are always fixed so maps don't drift while
+   * idle: a new map is placed by the first layout it appears in and then
+   * anchored; dragging a hub moves its anchor. Kept for maps that drop out of the
+   * data, so one that comes back returns to the same spot.
+   */
+  private mapAnchors = new Map<string, { x: number; y: number }>();
   private sim: Simulation<SimNode, SimLink> = forceSimulation<SimNode, SimLink>()
     .stop()
     .on("tick", () => this.draw());
@@ -237,15 +245,28 @@ export class GraphCanvas {
 
     if (firstLayout) {
       // Pre-settle so the first paint is already close to its final shape,
-      // then let the tail of the simulation run live.
+      // then anchor any newly placed maps and let the tickets' tail run live.
       this.sim.alpha(1);
       for (let i = 0; i < 160; i++) this.sim.tick();
+      this.anchorNewMaps();
       this.fit();
       this.sim.restart();
     } else if (reshaped) {
       this.sim.alpha(0.3).restart();
     } else if (resized) {
       this.sim.alpha(0.08).restart();
+    }
+  }
+
+  /** Fix every map hub that has no anchor yet where the layout just put it. */
+  private anchorNewMaps(): void {
+    for (const node of this.simNodes.values()) {
+      if (node.data.kind !== "map" || this.mapAnchors.has(node.id)) continue;
+      const x = node.x ?? 0;
+      const y = node.y ?? 0;
+      this.mapAnchors.set(node.id, { x, y });
+      node.fx = x;
+      node.fy = y;
     }
   }
 
@@ -324,7 +345,11 @@ export class GraphCanvas {
       }
       node.data = data;
       node.r = data.kind === "map" ? R_MAP : data.closed ? R_CLOSED : R_OPEN;
-      if (this.pinned.has(data.id)) {
+      const anchor = data.kind === "map" ? this.mapAnchors.get(data.id) : undefined;
+      if (anchor) {
+        node.fx = anchor.x;
+        node.fy = anchor.y;
+      } else if (this.pinned.has(data.id)) {
         node.fx = node.fx ?? node.x;
         node.fy = node.fy ?? node.y;
       } else if (data.kind === "map" && singleMap) {
@@ -374,7 +399,8 @@ export class GraphCanvas {
           },
         ),
       )
-      // Only maps and orphans are held near the origin; tickets have no gravity.
+      // Unanchored maps (only during their first layout) and orphans are held near the
+      // origin; tickets have no gravity.
       .force("x", forceX<SimNode>(0).strength(hold))
       .force("y", forceY<SimNode>(0).strength(hold));
   }
@@ -691,8 +717,14 @@ export class GraphCanvas {
       this.gesture = null;
       svg.removeClass("is-dragging");
       if (gesture.node && gesture.moved) {
-        this.pinned.add(gesture.node.id);
-        this.nodeEls.get(gesture.node.id)?.addClass("wf-gnode-pinned");
+        const node = gesture.node;
+        if (node.data.kind === "map") {
+          // Hubs are always held; dragging just moves where.
+          this.mapAnchors.set(node.id, { x: node.fx ?? node.x ?? 0, y: node.fy ?? node.y ?? 0 });
+        } else {
+          this.pinned.add(node.id);
+          this.nodeEls.get(node.id)?.addClass("wf-gnode-pinned");
+        }
         this.sim.alphaTarget(0);
       } else if (gesture.node && !cancelled) {
         this.activate(gesture.node);
@@ -759,16 +791,15 @@ export class GraphCanvas {
     menu.showAtMouseEvent(event);
   }
 
+  /** Release dragged tickets; map hubs stay anchored. */
   private unpin(ids: string[]): void {
-    const singleMap = [...this.simNodes.values()].filter((node) => node.data.kind === "map").length === 1;
     for (const id of ids) {
       this.pinned.delete(id);
       this.nodeEls.get(id)?.removeClass("wf-gnode-pinned");
       const node = this.simNodes.get(id);
-      if (!node) continue;
-      const centred = node.data.kind === "map" && singleMap;
-      node.fx = centred ? 0 : null;
-      node.fy = centred ? 0 : null;
+      if (!node || node.data.kind === "map") continue;
+      node.fx = null;
+      node.fy = null;
     }
     this.sim.alpha(0.4).restart();
   }
