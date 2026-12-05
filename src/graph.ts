@@ -25,6 +25,7 @@ import {
   type GraphNode,
 } from "./graph-model";
 import type { HoverCards } from "./hover";
+import { mapSeparation } from "./map-separation";
 import type WayfinderPlugin from "./main";
 import { TicketModal } from "./modal";
 import type { MapTree, Ticket } from "./model";
@@ -34,6 +35,11 @@ const WAVE_AMP = 1.6;
 const R_MAP = 20;
 const R_OPEN = 9;
 const R_CLOSED = 5;
+/** Radial layering: a ticket's ring around its hub is RING_BASE + layer × RING_STEP. */
+const RING_BASE = 110;
+const RING_STEP = 85;
+/** Map disc margin past its outermost ring, for dots, labels and ring spread. */
+const DISC_PAD = 60;
 const ZOOM_MIN = 0.15;
 const ZOOM_MAX = 4;
 const DRAG_THRESHOLD = 4;
@@ -126,7 +132,7 @@ function radialLayers(byId: () => Map<string, SimNode>): ((alpha: number) => voi
       const dx = (node.x ?? 0) - hx;
       const dy = (node.y ?? 0) - hy;
       const dist = Math.hypot(dx, dy) || 1;
-      const target = 110 + data.ticket.layer * 85;
+      const target = RING_BASE + data.ticket.layer * RING_STEP;
       const pull = (target - dist) * 0.12 * alpha;
       node.vx = (node.vx ?? 0) + (dx / dist) * pull;
       node.vy = (node.vy ?? 0) + (dy / dist) * pull;
@@ -350,6 +356,23 @@ export class GraphCanvas {
       .force(
         "collide",
         boxCollide(),
+      )
+      // Keep each map's ticket cluster out of every other map's (and orphans out of maps).
+      .force(
+        "separate",
+        mapSeparation<SimNode>(
+          (node) =>
+            node.data.kind === "map"
+              ? { map: node.id, hub: true }
+              : node.data.mapId !== null
+                ? { map: node.data.mapId, hub: false }
+                : null,
+          (hub) => {
+            const tickets = hub.data.map?.tickets ?? [];
+            if (tickets.length === 0) return R_MAP + DISC_PAD;
+            return RING_BASE + Math.max(...tickets.map((t) => t.layer)) * RING_STEP + DISC_PAD;
+          },
+        ),
       )
       // Only maps and orphans are held near the origin; tickets have no gravity.
       .force("x", forceX<SimNode>(0).strength(hold))
