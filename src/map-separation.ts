@@ -26,8 +26,12 @@ export interface SeparationNode {
 
 /** Which map a node belongs to, and whether it is that map's hub; null for loose nodes. */
 export type Membership<N> = (node: N) => { map: string; hub: boolean } | null;
-/** Intended radius of the map whose hub is `hub`, covering its tickets and labels. */
-export type DiscRadius<N> = (hub: N) => number;
+/**
+ * The disc of the map whose hub is `hub`, covering its tickets and labels: a
+ * radius around the hub, or a radius around a point offset from the hub (a map
+ * whose tickets fan out to one side).
+ */
+export type DiscRadius<N> = (hub: N) => number | { r: number; dx: number; dy: number };
 
 const GAP = 40;
 const STRENGTH = 0.5;
@@ -36,6 +40,9 @@ interface Group<N> {
   hub: N;
   members: N[];
   r: number;
+  /** Disc centre relative to the hub. */
+  dx: number;
+  dy: number;
   mass: number;
 }
 
@@ -65,7 +72,9 @@ export function mapSeparation<N extends SeparationNode>(
       const hub = g.hub;
       if (!hub) continue;
       // A pinned hub is immovable: the other map takes the whole push.
-      discs.push({ hub, members: g.members, r: radius(hub), mass: hub.fx != null ? Infinity : g.members.length });
+      const disc = radius(hub);
+      const { r, dx, dy } = typeof disc === "number" ? { r: disc, dx: 0, dy: 0 } : disc;
+      discs.push({ hub, members: g.members, r, dx, dy, mass: hub.fx != null ? Infinity : g.members.length });
     }
 
     for (let i = 0; i < discs.length; i++) {
@@ -73,8 +82,8 @@ export function mapSeparation<N extends SeparationNode>(
         const a = discs[i];
         const b = discs[j];
         if (a.mass === Infinity && b.mass === Infinity) continue;
-        let dx = (b.hub.x ?? 0) - (a.hub.x ?? 0);
-        let dy = (b.hub.y ?? 0) - (a.hub.y ?? 0);
+        let dx = (b.hub.x ?? 0) + b.dx - (a.hub.x ?? 0) - a.dx;
+        let dy = (b.hub.y ?? 0) + b.dy - (a.hub.y ?? 0) - a.dy;
         let d = Math.hypot(dx, dy);
         const overlap = a.r + b.r + GAP - d;
         if (overlap <= 0) continue;
@@ -92,8 +101,8 @@ export function mapSeparation<N extends SeparationNode>(
 
     for (const node of loose) {
       for (const disc of discs) {
-        let dx = (node.x ?? 0) - (disc.hub.x ?? 0);
-        let dy = (node.y ?? 0) - (disc.hub.y ?? 0);
+        let dx = (node.x ?? 0) - (disc.hub.x ?? 0) - disc.dx;
+        let dy = (node.y ?? 0) - (disc.hub.y ?? 0) - disc.dy;
         let d = Math.hypot(dx, dy);
         const overlap = disc.r + GAP / 2 - d;
         if (overlap <= 0) continue;

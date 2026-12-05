@@ -140,3 +140,19 @@ test("with separation the small maps settle outside the huge map without stretch
   assert.ok(withIt.gap > 0);
   assert.ok(withIt.smallSpread < without.smallSpread * 1.2, "small maps keep their own shape");
 });
+
+test("a disc offset from its hub separates by where its tickets are, not where the hub is", () => {
+  // Hubs 300 apart; both maps fan out towards each other, so their offset discs overlap.
+  const a: N = { id: "a", map: "a", hub: true, x: 0, y: 0, vx: 0, vy: 0 };
+  const b: N = { id: "b", map: "b", hub: true, x: 300, y: 0, vx: 0, vy: 0 };
+  const offsets = new Map([["a", 100], ["b", -100]]);
+  const run = (disc: (hub: N) => number | { r: number; dx: number; dy: number }): number => {
+    const nodes = [{ ...a }, { ...b }];
+    const force = mapSeparation<N>(membership, disc);
+    force.initialize(nodes);
+    force(1);
+    return (nodes[1]!.vx ?? 0) - (nodes[0]!.vx ?? 0);
+  };
+  assert.equal(run(() => 100), 0, "centred discs 300 apart with r=100 don't touch");
+  assert.ok(run((hub) => ({ r: 100, dx: offsets.get(hub.id)!, dy: 0 })) > 0, "offset discs overlap and push apart");
+});

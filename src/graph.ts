@@ -42,6 +42,15 @@ const RING_BASE = 110;
 const RING_STEP = 85;
 /** Map disc margin past its outermost ring, for dots, labels and ring spread. */
 const DISC_PAD = 60;
+const CHARGE_REACH = 450;
+/** Repulsion reach while maps close up after their discs are measured. */
+const CHARGE_REACH_CLOSE_UP = 160;
+/**
+ * A measured disc is the circle around a map's bounding box, which still
+ * overstates a lopsided map; scaled down, maps nestle closer while label
+ * collision keeps their nodes apart. Lower packs tighter but risks maps tangling.
+ */
+const MEASURED_DISC_SCALE = 0.75;
 const ZOOM_MIN = 0.15;
 const ZOOM_MAX = 4;
 const DRAG_THRESHOLD = 4;
@@ -249,6 +258,9 @@ export class GraphCanvas {
   private shown: GraphData | null = null;
   /** Each map as of the latest sync: discs are sized for where a playback is heading. */
   private targetMaps = new Map<string, MapTree>();
+  /** Each map's disc radius as measured at the last layout (see measureDiscs). */
+  private chargeForce = forceManyBody<SimNode>().strength(-340).distanceMax(CHARGE_REACH);
+  private measuredDiscs = new Map<string, { r: number; dx: number; dy: number }>();
   private playback: {
     from: GraphData;
     to: GraphData;
@@ -385,6 +397,15 @@ export class GraphCanvas {
       // then anchor any newly placed maps and let the tickets' tail run live.
       this.sim.alpha(1);
       for (let i = 0; i < 160; i++) this.sim.tick();
+      // The depth-based disc estimate overshoots, which leaves wide gaps between maps:
+      // measure each map's actual spread and settle again so the maps close up.
+      // Repulsion reaches across maps too; shorten it for this pass, so that once each
+      // map's shape has formed only the measured discs keep maps apart.
+      this.measureDiscs();
+      this.chargeForce.distanceMax(CHARGE_REACH_CLOSE_UP);
+      this.sim.alpha(0.6);
+      for (let i = 0; i < 160; i++) this.sim.tick();
+      this.chargeForce.distanceMax(CHARGE_REACH);
       this.anchorNewMaps();
       if (smoothFit && !initial) this.smoothFit();
       else this.fit();
@@ -407,9 +428,52 @@ export class GraphCanvas {
     // Finish a running playback first, so the layout is for the synced graph.
     const graph = this.playback?.to ?? this.shown;
     this.stopPlayback();
-    for (const node of graph.nodes) if (node.kind === "map") this.mapAnchors.delete(node.id);
+    for (const node of graph.nodes) {
+      if (node.kind !== "map") continue;
+      this.mapAnchors.delete(node.id);
+      this.measuredDiscs.delete(node.id);
+    }
     this.simNodes = new Map([...this.simNodes].filter(([id]) => this.pinned.has(id)));
     this.render(graph, new Map(), [], { smoothFit: this.options.animate && !prefersReducedMotion(), forceLayout: true });
+  }
+
+  /**
+   * Freeze each map's disc at the spread its tickets (dots and labels) actually
+   * settled to. Taken once per layout, never live, so the disc can't feed back
+   * into the spread. Maps still missing tickets (part-way through a playback)
+   * keep the depth-based estimate.
+   */
+  private measureDiscs(): void {
+    this.measuredDiscs.clear();
+    const members = new Map<string, SimNode[]>();
+    for (const node of this.simNodes.values()) {
+      if (node.data.mapId === null) continue;
+      let list = members.get(node.data.mapId);
+      if (!list) members.set(node.data.mapId, (list = []));
+      list.push(node);
+    }
+    for (const hub of this.simNodes.values()) {
+      if (hub.data.kind !== "map") continue;
+      const tickets = members.get(hub.id) ?? [];
+      const expected = (this.targetMaps.get(hub.id) ?? hub.data.map)?.tickets.length ?? 0;
+      if (tickets.length === 0 || tickets.length < expected) continue;
+      // Centre the disc on the map's bounding box, not its hub: tickets often fan out to one side.
+      const hx = hub.x ?? 0;
+      const hy = hub.y ?? 0;
+      const corners: [number, number][] = [];
+      for (const node of [hub, ...tickets]) {
+        const box = nodeBox(node);
+        const x = (node.x ?? 0) - hx;
+        const y = (node.y ?? 0) - hy;
+        corners.push([x + box.l, y + box.t], [x + box.r, y + box.t], [x + box.l, y + box.b], [x + box.r, y + box.b]);
+      }
+      const xs = corners.map(([x]) => x);
+      const ys = corners.map(([, y]) => y);
+      const dx = (Math.min(...xs) + Math.max(...xs)) / 2;
+      const dy = (Math.min(...ys) + Math.max(...ys)) / 2;
+      const r = Math.max(...corners.map(([x, y]) => Math.hypot(x - dx, y - dy)));
+      this.measuredDiscs.set(hub.id, { r, dx, dy });
+    }
   }
 
   /** Record each map's progress; returns the maps whose last ticket closed since the last mount. */
@@ -601,7 +665,6 @@ export class GraphCanvas {
     this.simNodes = next;
 
     this.links = graph.links.map((data) => ({ data, source: data.source, target: data.target }));
-    const charge = (): number => -340;
     const hold = (node: SimNode): number =>
       node.data.kind === "map" ? 0.16 : node.data.mapId === null ? 0.03 : 0;
     this.sim
@@ -613,7 +676,7 @@ export class GraphCanvas {
           .distance((link) => (link.data.kind === "root" ? 70 : 60)),
       )
       .force("radial", radialLayers(() => this.simNodes))
-      .force("charge", forceManyBody<SimNode>().strength(charge).distanceMax(450))
+      .force("charge", this.chargeForce)
       .force(
         "collide",
         boxCollide(),
@@ -629,6 +692,8 @@ export class GraphCanvas {
                 ? { map: node.data.mapId, hub: false }
                 : null,
           (hub) => {
+            const measured = this.measuredDiscs.get(hub.id);
+            if (measured !== undefined) return { ...measured, r: measured.r * MEASURED_DISC_SCALE };
             // Sized for the synced map, so a map filling in during a playback isn't crowded.
             const tickets = (this.targetMaps.get(hub.id) ?? hub.data.map)?.tickets ?? [];
             if (tickets.length === 0) return R_MAP + DISC_PAD;
