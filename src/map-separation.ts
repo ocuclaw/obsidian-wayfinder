@@ -70,8 +70,8 @@ export function mapSeparation<N extends SeparationNode>(
 
     for (let i = 0; i < discs.length; i++) {
       for (let j = i + 1; j < discs.length; j++) {
-        const a = discs[i]!;
-        const b = discs[j]!;
+        const a = discs[i];
+        const b = discs[j];
         if (a.mass === Infinity && b.mass === Infinity) continue;
         let dx = (b.hub.x ?? 0) - (a.hub.x ?? 0);
         let dy = (b.hub.y ?? 0) - (a.hub.y ?? 0);
