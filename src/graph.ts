@@ -25,6 +25,7 @@ import {
   type GraphNode,
 } from "./graph-model";
 import { Celebrations, newlyCompleted, type MapProgress } from "./graph-celebration";
+import { planPlayback, playbackFrame, type PlaybackStep, type Pulse } from "./graph-playback";
 import type { HoverCards } from "./hover";
 import { mapSeparation } from "./map-separation";
 import type WayfinderPlugin from "./main";
@@ -47,6 +48,13 @@ const DRAG_THRESHOLD = 4;
 const HOVER_CTA = "Click for details + comments · right-click for actions";
 /** Let the last ticket's close pulse land before a map's celebration starts. */
 const CELEBRATE_DELAY = 600;
+/** A sync's changes play back one at a time, this far apart (animation on). */
+const STEP_GAP = 100;
+/** How long a newly created node is watched for leaving the view while the layout places it. */
+const OFFSCREEN_WATCH = 2000;
+/** Margin kept around the graph when fitting, in graph units. */
+const FIT_PAD = 16;
+const FIT_TWEEN = 650;
 
 interface SimNode extends SimulationNodeDatum {
   id: string;
@@ -158,6 +166,11 @@ export interface GraphMountOptions {
   selectionMode: boolean;
   /** Wave motion and map-complete celebrations on/off (CSS glow animations are toggled by the view). */
   animate: boolean;
+  /**
+   * This render brings in a sync's new data: its changes play back one at a time
+   * (animation on), and new nodes that land outside the view re-fit it.
+   */
+  fromSync: boolean;
   selected(ticket: Ticket): boolean;
   changed(node: GraphNode): boolean;
   /** Takeable at the previous render, claimed now. */
@@ -232,18 +245,123 @@ export class GraphCanvas {
   private resizeObserver: ResizeObserver | null = null;
   private gesture: Gesture | null = null;
   private options: GraphMountOptions | null = null;
+  /** The graph on screen: the synced graph, or a frame part-way through a playback. */
+  private shown: GraphData | null = null;
+  /** Each map as of the latest sync: discs are sized for where a playback is heading. */
+  private targetMaps = new Map<string, MapTree>();
+  private playback: {
+    from: GraphData;
+    to: GraphData;
+    steps: PlaybackStep[];
+    played: number;
+    applied: Set<string>;
+    timer: number;
+  } | null = null;
+  /** Newly created nodes being watched for leaving the view, until the given time. */
+  private offscreenWatch = new Map<string, number>();
+  /** An eased re-fit in progress; its target is recomputed each frame as nodes settle. */
+  private tween: { from: { x: number; y: number; k: number }; start: number } | null = null;
 
   /** Render `maps`/`orphans` into `host`, keeping layout state from earlier mounts. */
   mount(host: HTMLElement, maps: MapTree[], orphans: Ticket[], options: GraphMountOptions): void {
     this.options = options;
     const graph = buildGraph(maps, orphans);
+    this.targetMaps = new Map(graph.nodes.flatMap((node) => (node.kind === "map" && node.map ? [[node.id, node.map]] : [])));
+    // Pulses are read now: the view's "changed since last render" moves on right after this call.
+    const pulses = this.pulsesFor(graph);
+    // A sync landing mid-playback carries the unplayed steps' pulses into the new one.
+    const pending = this.stopPlayback();
+    for (const [id, pulse] of pending) if (!pulses.has(id)) pulses.set(id, pulse);
+
+    // Same host still on screen: update in place so unchanged nodes keep their
+    // running CSS animations and the view doesn't flash or re-fit.
+    if (host !== this.host || !this.svg?.isConnected) this.buildScaffold(host);
+    const motion = options.animate && !prefersReducedMotion();
+    if (motion) this.startWaves();
+    else {
+      this.stopWaves();
+      this.fx.stop();
+      this.tween = null;
+      this.waveTime = 0;
+    }
+
+    const from = this.shown;
+    if (options.fromSync && from) {
+      const steps = planPlayback(from, graph, pulses);
+      if (motion && steps.length > 1) {
+        this.startPlayback(from, graph, steps);
+        return;
+      }
+      const entering = steps.flatMap((step) => step.entering);
+      this.render(graph, pulses, entering, { smoothFit: motion });
+      return;
+    }
+    this.render(graph, pulses, [], { smoothFit: false });
+  }
+
+  /** How each node pulses on this render, per the view's change tracking. */
+  private pulsesFor(graph: GraphData): Map<string, Pulse> {
+    const options = this.options!;
+    const pulses = new Map<string, Pulse>();
+    for (const node of graph.nodes) {
+      const ticket = node.ticket;
+      // A claim also bumps updated_at, so it gets the green claim pulse instead of the generic one.
+      if (ticket && options.claimedSinceLastRender(ticket)) pulses.set(node.id, "claimed");
+      else if (options.changed(node)) pulses.set(node.id, "changed");
+    }
+    return pulses;
+  }
+
+  private startPlayback(from: GraphData, to: GraphData, steps: PlaybackStep[]): void {
+    const playback = { from, to, steps, played: 0, applied: new Set<string>(), timer: 0 };
+    this.playback = playback;
+    const playNext = (): void => {
+      const step = steps[playback.played++];
+      for (const key of step.keys) playback.applied.add(key);
+      const last = playback.played === steps.length;
+      if (last) this.playback = null;
+      else playback.timer = window.setTimeout(playNext, STEP_GAP);
+      // The last frame is exactly the synced graph, side-effect restyles included.
+      const frame = last ? to : playbackFrame(from, to, playback.applied);
+      this.render(frame, step.pulses, step.entering, { smoothFit: true });
+    };
+    playNext();
+  }
+
+  /** Cancel a running playback where it is; returns the pulses its unplayed steps still owed. */
+  private stopPlayback(): Map<string, Pulse> {
+    const pending = new Map<string, Pulse>();
+    const playback = this.playback;
+    if (!playback) return pending;
+    window.clearTimeout(playback.timer);
+    for (const step of playback.steps.slice(playback.played)) {
+      for (const [id, pulse] of step.pulses) pending.set(id, pulse);
+    }
+    this.playback = null;
+    return pending;
+  }
+
+  /**
+   * Show `graph`: reconcile the layout, update the DOM in place and re-settle as
+   * much as the change needs. `entering` nodes grow in and, when this render comes
+   * from a sync, are watched for leaving the view.
+   */
+  private render(
+    graph: GraphData,
+    pulses: Map<string, Pulse>,
+    entering: string[],
+    { smoothFit }: { smoothFit: boolean },
+  ): void {
+    const options = this.options!;
+    this.shown = graph;
     const key = structureKey(graph);
     const mapIds = graph.nodes
       .filter((node) => node.kind === "map")
       .map((node) => node.id)
       .join(",");
     const topology = topologyKey(graph);
-    const firstLayout = this.lastKey === null || mapIds !== this.lastMapIds;
+    const initial = this.lastKey === null;
+    const firstLayout = initial || mapIds !== this.lastMapIds;
     // Tickets or dependencies added/removed: re-settle. Only sizes changed (a ticket
     // closed or reopened): nudge, so the rest of the graph stays where it is.
     const reshaped = !firstLayout && topology !== this.lastTopology;
@@ -253,18 +371,13 @@ export class GraphCanvas {
     this.lastMapIds = mapIds;
 
     this.reconcile(graph);
-    // Same host still on screen: update in place so unchanged nodes keep their
-    // running CSS animations and the view doesn't flash or re-fit.
-    if (host !== this.host || !this.svg?.isConnected) this.buildScaffold(host);
-    this.updateDom(graph);
+    this.updateDom(graph, pulses, new Set(entering));
+    if (options.fromSync) {
+      const until = performance.now() + OFFSCREEN_WATCH;
+      for (const id of entering) this.offscreenWatch.set(id, until);
+    }
     this.draw();
     const motion = options.animate && !prefersReducedMotion();
-    if (motion) this.startWaves();
-    else {
-      this.stopWaves();
-      this.fx.stop();
-      this.waveTime = 0;
-    }
     const completed = this.trackProgress(graph);
 
     if (firstLayout) {
@@ -273,7 +386,8 @@ export class GraphCanvas {
       this.sim.alpha(1);
       for (let i = 0; i < 160; i++) this.sim.tick();
       this.anchorNewMaps();
-      this.fit();
+      if (smoothFit && !initial) this.smoothFit();
+      else this.fit();
       this.sim.restart();
     } else if (reshaped) {
       this.sim.alpha(0.3).restart();
@@ -307,6 +421,8 @@ export class GraphCanvas {
   }
 
   destroy(): void {
+    this.stopPlayback();
+    this.tween = null;
     this.stopWaves();
     this.fx.stop();
     if (this.frameId !== null) window.cancelAnimationFrame(this.frameId);
@@ -324,30 +440,96 @@ export class GraphCanvas {
 
   /** Scale and centre so every node is visible. */
   fit(): void {
+    const target = this.fitTarget();
+    if (!target) return;
+    this.tween = null;
+    this.view = target;
+    this.placed = true;
+    this.userMoved = false;
+    this.applyView();
+  }
+
+  /** The view that shows every node's dot and label. */
+  private fitTarget(): { x: number; y: number; k: number } | null {
     const svg = this.svg;
-    if (!svg || this.simNodes.size === 0) return;
+    if (!svg || this.simNodes.size === 0) return null;
     const { width, height } = svg.getBoundingClientRect();
-    if (width === 0 || height === 0) return;
+    if (width === 0 || height === 0) return null;
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
     for (const node of this.simNodes.values()) {
-      const pad = node.r + (node.data.kind === "map" ? 40 : 22);
-      minX = Math.min(minX, (node.x ?? 0) - pad);
-      maxX = Math.max(maxX, (node.x ?? 0) + pad);
-      minY = Math.min(minY, (node.y ?? 0) - pad);
-      maxY = Math.max(maxY, (node.y ?? 0) + pad);
+      const box = nodeBox(node);
+      const x = node.x ?? 0;
+      const y = node.y ?? 0;
+      minX = Math.min(minX, x + box.l - FIT_PAD);
+      maxX = Math.max(maxX, x + box.r + FIT_PAD);
+      minY = Math.min(minY, y + box.t - FIT_PAD);
+      maxY = Math.max(maxY, y + box.b + FIT_PAD);
     }
     const k = clamp(Math.min(width / (maxX - minX), height / (maxY - minY), 2), ZOOM_MIN, ZOOM_MAX);
-    this.view = {
-      k,
-      x: width / 2 - ((minX + maxX) / 2) * k,
-      y: height / 2 - ((minY + maxY) / 2) * k,
-    };
+    return { k, x: width / 2 - ((minX + maxX) / 2) * k, y: height / 2 - ((minY + maxY) / 2) * k };
+  }
+
+  /** Ease into the fit (instant without animation); the target follows nodes still settling. */
+  private smoothFit(): void {
+    if (!this.options?.animate || prefersReducedMotion()) {
+      this.fit();
+      return;
+    }
+    this.tween = { from: { ...this.view }, start: performance.now() };
     this.placed = true;
     this.userMoved = false;
-    this.applyView();
+    this.requestFrame();
+  }
+
+  private stepTween(ms: number): void {
+    const tween = this.tween;
+    const target = this.fitTarget();
+    const rect = this.svg?.getBoundingClientRect();
+    if (!tween || !target || !rect) {
+      this.tween = null;
+      return;
+    }
+    const p = Math.min(1, Math.max(0, (ms - tween.start) / FIT_TWEEN));
+    const e = 1 - Math.pow(1 - p, 3);
+    // Ease the world point at the centre and the zoom (geometrically), not the raw translate.
+    const cx = (v: { x: number; y: number; k: number }): number => (rect.width / 2 - v.x) / v.k;
+    const cy = (v: { x: number; y: number; k: number }): number => (rect.height / 2 - v.y) / v.k;
+    const k = tween.from.k * Math.pow(target.k / tween.from.k, e);
+    const x = cx(tween.from) + (cx(target) - cx(tween.from)) * e;
+    const y = cy(tween.from) + (cy(target) - cy(tween.from)) * e;
+    this.view = { k, x: rect.width / 2 - x * k, y: rect.height / 2 - y * k };
+    if (p >= 1) this.tween = null;
+  }
+
+  /** Re-fit when a node created by a sync has strayed outside the view. */
+  private checkOffscreen(): void {
+    if (this.offscreenWatch.size === 0 || this.tween || this.gesture) return;
+    const rect = this.svg?.getBoundingClientRect();
+    if (!rect || rect.width === 0) return;
+    const now = performance.now();
+    const { x, y, k } = this.view;
+    for (const [id, until] of this.offscreenWatch) {
+      const node = this.simNodes.get(id);
+      if (!node || now > until) {
+        this.offscreenWatch.delete(id);
+        continue;
+      }
+      const box = nodeBox(node);
+      const nx = node.x ?? 0;
+      const ny = node.y ?? 0;
+      const outside =
+        x + (nx + box.l) * k < -1 ||
+        y + (ny + box.t) * k < -1 ||
+        x + (nx + box.r) * k > rect.width + 1 ||
+        y + (ny + box.b) * k > rect.height + 1;
+      if (outside) {
+        this.smoothFit();
+        return;
+      }
+    }
   }
 
   // ── layout state ─────────────────────────────────────────────────────────
@@ -432,7 +614,8 @@ export class GraphCanvas {
                 ? { map: node.data.mapId, hub: false }
                 : null,
           (hub) => {
-            const tickets = hub.data.map?.tickets ?? [];
+            // Sized for the synced map, so a map filling in during a playback isn't crowded.
+            const tickets = (this.targetMaps.get(hub.id) ?? hub.data.map)?.tickets ?? [];
             if (tickets.length === 0) return R_MAP + DISC_PAD;
             return RING_BASE + Math.max(...tickets.map((t) => t.layer)) * RING_STEP + DISC_PAD;
           },
@@ -478,16 +661,19 @@ export class GraphCanvas {
   }
 
   /** Bring the canvas in line with `graph`, replacing only nodes whose markup changed. */
-  private updateDom(graph: GraphData): void {
+  private updateDom(graph: GraphData, pulses: Map<string, Pulse>, entering: Set<string>): void {
     const edges = this.edgesGroup;
     const nodes = this.nodesGroup;
     if (!edges || !nodes) return;
     const byId = this.simNodes;
 
     // Edges carry no animation state: rebuild them outright.
+    const oldLinks = new Set(this.edgeEls.map(({ link }) => link.data.id));
+    const hadEdges = this.edgeEls.length > 0 || this.nodeEls.size > 0;
     edges.replaceChildren();
     this.edgeEls = this.links.map((link) => {
       const el = svgEl(edges, "line", edgeClass(link.data, byId));
+      if (hadEdges && !oldLinks.has(link.data.id)) el.addClass("wf-gedge-enter");
       return { link, el };
     });
 
@@ -514,7 +700,9 @@ export class GraphCanvas {
         el = fresh;
       }
       el.toggleClass("wf-gnode-pinned", this.pinned.has(data.id));
-      this.addPulse(el, node);
+      if (entering.has(data.id)) el.addClass("wf-gnode-enter");
+      const pulse = pulses.get(data.id);
+      if (pulse) this.addPulse(el, node, pulse);
       nextEls.set(data.id, el);
       nextSigs.set(data.id, sig);
     }
@@ -524,16 +712,11 @@ export class GraphCanvas {
     this.options?.hoverCards.clearIfDetached();
   }
 
-  /** Restart a node's pulse ring when it changed since the last render. */
-  private addPulse(el: SVGGElement, node: SimNode): void {
-    const options = this.options!;
-    const ticket = node.data.ticket;
-    // A claim also bumps updated_at, so it gets the green claim pulse instead of the generic one.
-    const claimed = !!ticket && options.claimedSinceLastRender(ticket);
-    if (!claimed && !options.changed(node.data)) return;
+  /** Restart a node's pulse ring. */
+  private addPulse(el: SVGGElement, node: SimNode, kind: Pulse): void {
     el.querySelector(":scope > .wf-gnode-pulse")?.remove();
     const pulse = document.createElementNS(SVG_NS, "circle");
-    pulse.setAttribute("class", claimed ? "wf-gnode-pulse wf-gnode-pulse-claimed" : "wf-gnode-pulse");
+    pulse.setAttribute("class", kind === "claimed" ? "wf-gnode-pulse wf-gnode-pulse-claimed" : "wf-gnode-pulse");
     pulse.setAttribute("r", String(node.r + 2));
     el.insertBefore(pulse, el.querySelector(":scope > .wf-gnode-dot"));
   }
@@ -663,10 +846,12 @@ export class GraphCanvas {
     if (this.waving) this.waveTime = ms / 1000;
     const celebrating = this.fx.animating;
     if (celebrating) this.fx.frame(ms);
+    const tweening = this.tween !== null;
+    if (tweening) this.stepTween(ms);
     this.draw();
     // Shake rides on the viewport; also re-apply once after it ends to settle it.
-    if (celebrating || this.fx.animating) this.applyView();
-    if (this.waving || this.fx.animating) this.requestFrame();
+    if (celebrating || this.fx.animating || tweening) this.applyView();
+    if (this.waving || this.fx.animating || this.tween) this.requestFrame();
   }
 
   private draw(): void {
@@ -691,6 +876,7 @@ export class GraphCanvas {
       el.setAttr("x2", String(round((target.x ?? 0) + tx)));
       el.setAttr("y2", String(round((target.y ?? 0) + ty)));
     }
+    this.checkOffscreen();
   }
 
   private applyView(): void {
@@ -718,6 +904,7 @@ export class GraphCanvas {
       (event: WheelEvent) => {
         event.preventDefault();
         event.stopPropagation();
+        this.tween = null;
         const rect = svg.getBoundingClientRect();
         // Trackpad pinch arrives as ctrl+wheel with small deltas.
         const speed = event.ctrlKey ? 0.01 : 0.0015;
@@ -730,6 +917,7 @@ export class GraphCanvas {
       if (event.button !== 0) return;
       const nodeEl = (event.target as Element).closest<SVGGElement>(".wf-gnode");
       const node = nodeEl ? this.simNodes.get(nodeEl.dataset.id ?? "") ?? null : null;
+      this.tween = null;
       this.gesture = {
         pointerId: event.pointerId,
         startX: event.clientX,

@@ -122,6 +122,8 @@ export class WayfinderView extends ItemView {
   private graphArea: HTMLElement | null = null;
   /** Takeable (frontier) tickets as of the previous render — drives claim pulses. */
   private prevFrontier: Set<string> | null = null;
+  /** The render in progress brings in newly synced data (not a filter or mode change). */
+  private renderingSync = false;
 
   async onOpen(): Promise<void> {
     this.registerEvent(this.plugin.events.on("wayfinder:updated", () => this.onDataUpdated()));
@@ -220,7 +222,13 @@ export class WayfinderView extends ItemView {
       this.updateSyncStatus();
       return;
     }
-    this.render();
+    // Only this render carries a sync's changes: the graph plays them back.
+    this.renderingSync = true;
+    try {
+      this.render();
+    } finally {
+      this.renderingSync = false;
+    }
   }
 
   private get configuredRepos(): string[] {
@@ -551,6 +559,7 @@ export class WayfinderView extends ItemView {
       hoverCards: this.hoverCards,
       selectionMode: this.selectionMode,
       animate: this.graphAnimate,
+      fromSync: this.renderingSync,
       selected: (ticket) => this.selectedIssues.has(issueKey(ticket.repo, ticket.issue.number)),
       changed: (node) => {
         const issue = node.ticket ? node.ticket.issue : node.map?.issue;

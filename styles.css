@@ -438,6 +438,21 @@ body:not(.is-mobile) .wf-tally-right { margin-left: 0; }
   }
 }
 
+/* New on a sync: nodes grow in, edges fade in (graph.ts playback). The progress ring keeps
+   its rotate(-90) inside the animation, since a CSS transform replaces the attribute. */
+@media (prefers-reduced-motion: no-preference) {
+  .wf-gnode-enter > :not(.wf-gnode-label):not(.wf-gnode-progress):not(.wf-gnode-pulse) {
+    animation: wf-genter 520ms cubic-bezier(0.25, 1.7, 0.5, 1);
+  }
+  .wf-gnode-enter > .wf-gnode-progress { animation: wf-genter-ring 520ms cubic-bezier(0.25, 1.7, 0.5, 1); }
+  .wf-gnode-enter > .wf-gnode-label { animation: wf-gfade 400ms 200ms ease-out backwards; }
+  @keyframes wf-genter { from { transform: scale(0); } to { transform: scale(1); } }
+  @keyframes wf-genter-ring { from { transform: rotate(-90deg) scale(0); } to { transform: rotate(-90deg) scale(1); } }
+  @keyframes wf-gfade { from { opacity: 0; } to { opacity: 1; } }
+  .wf-gedge-enter { animation: wf-gedge-enter 600ms ease-out; }
+  @keyframes wf-gedge-enter { from { opacity: 0; stroke-width: 4; } }
+}
+
 /* map-complete celebration (graph-celebration.ts): cascade of light to the hub, then a shockwave */
 .wf-graph-fx { pointer-events: none; }
 .wf-fx-comet { fill: var(--wf-fx-hot); filter: drop-shadow(0 0 4px var(--wf-map)) drop-shadow(0 0 10px var(--wf-map)); }
