@@ -11,6 +11,9 @@ export interface ToolbarControls {
   syncStatusText: string;
   selectionMode: boolean;
   mode: ViewMode;
+  /** Graph or hybrid: zoom drives the graph canvas; tree-only controls hide. */
+  graphMode: boolean;
+  animate: boolean;
   zoom: number;
   anyExpanded: boolean;
   mapChoices: MapChoice[];
@@ -18,10 +21,14 @@ export interface ToolbarControls {
   showCompletedMaps: boolean;
   incompleteTicketsOnly: boolean;
   repos: { repo: string; shown: boolean }[];
+  syncing: boolean;
   toggleSelectionMode: () => void;
+  toggleAnimate: () => void;
   toggleAllMaps: (anyExpanded: boolean) => void;
   setZoom: (zoom: number) => void;
   adjustZoom: (factor: number) => void;
+  /** Graph: lay the visible maps out afresh, dropping where their hubs were dragged. */
+  respreadMaps: () => void;
   setMode: (mode: ViewMode) => void;
   setSelectedMap: (key: string | null) => void;
   setShowCompletedMaps: (show: boolean) => void;
@@ -72,16 +79,21 @@ export function renderToolbar(
   }
 
   const right = bar.createDiv({ cls: "wf-tally-right" });
-  right.createSpan({ cls: "wf-sync-status", text: controls.syncStatusText });
+  if (Platform.isMobile) {
+    right.createSpan({ cls: "wf-sync-status", text: controls.syncStatusText });
+  }
   if (controls.repos.length >= 2) renderRepoFilter(right, controls);
   if (!Platform.isMobile) renderDesktopControls(right, controls);
 
   const refresh = right.createEl("button", {
-    cls: "wf-refresh",
+    cls: `wf-refresh wf-refresh-now${controls.syncing ? " is-syncing" : ""}`,
     attr: { "aria-label": "Refresh now" },
   });
   setIcon(refresh, "refresh-cw");
   refresh.addEventListener("click", controls.refresh);
+  if (!Platform.isMobile) {
+    bar.createDiv({ cls: "wf-sync-status wf-sync-row", text: controls.syncStatusText });
+  }
   if (Platform.isMobile) {
     const overflow = right.createEl("button", {
       cls: "wf-refresh",
@@ -148,37 +160,55 @@ function renderDesktopControls(right: HTMLElement, controls: ToolbarControls): v
     controls.setShowCompletedMaps(!controls.showCompletedMaps),
   );
 
-  const incompleteBtn = right.createEl("button", {
-    cls: `wf-refresh wf-filter-toggle${controls.incompleteTicketsOnly ? " is-active" : ""}`,
-    text: "Incomplete tickets",
-    attr: {
-      "aria-label": controls.incompleteTicketsOnly
-        ? "Show all tickets"
-        : "Show only incomplete tickets",
-      "aria-pressed": String(controls.incompleteTicketsOnly),
-    },
-  });
-  incompleteBtn.addEventListener("click", () =>
-    controls.setIncompleteTicketsOnly(!controls.incompleteTicketsOnly),
-  );
+  // The graph always shows resolved tickets, so this filter is tree/list only.
+  if (!controls.graphMode) {
+    const incompleteBtn = right.createEl("button", {
+      cls: `wf-refresh wf-filter-toggle${controls.incompleteTicketsOnly ? " is-active" : ""}`,
+      text: "Incomplete tickets",
+      attr: {
+        "aria-label": controls.incompleteTicketsOnly
+          ? "Show all tickets"
+          : "Show only incomplete tickets",
+        "aria-pressed": String(controls.incompleteTicketsOnly),
+      },
+    });
+    incompleteBtn.addEventListener("click", () =>
+      controls.setIncompleteTicketsOnly(!controls.incompleteTicketsOnly),
+    );
+  }
 
-  const selectBtn = right.createEl("button", {
-    cls: `wf-refresh wf-select-toggle${controls.selectionMode ? " is-active" : ""}`,
-    attr: {
-      "aria-label": controls.selectionMode ? "Leave ticket selection mode" : "Select tickets",
-      "aria-pressed": String(controls.selectionMode),
-    },
-  });
-  setIcon(selectBtn, "list-checks");
-  selectBtn.createSpan({ text: controls.selectionMode ? "Selecting" : "Select" });
-  selectBtn.addEventListener("click", controls.toggleSelectionMode);
+  // Ticket selection does not work on graph nodes, so graph modes omit it.
+  if (!controls.graphMode) {
+    const selectBtn = right.createEl("button", {
+      cls: `wf-refresh wf-select-toggle${controls.selectionMode ? " is-active" : ""}`,
+      attr: {
+        "aria-label": controls.selectionMode ? "Leave ticket selection mode" : "Select tickets",
+        "aria-pressed": String(controls.selectionMode),
+      },
+    });
+    setIcon(selectBtn, "list-checks");
+    selectBtn.createSpan({ text: controls.selectionMode ? "Selecting" : "Select" });
+    selectBtn.addEventListener("click", controls.toggleSelectionMode);
+  } else {
+    const animBtn = right.createEl("button", {
+      cls: `wf-refresh wf-anim-toggle${controls.animate ? " is-active" : ""}`,
+      attr: {
+        "aria-label": controls.animate ? "Turn graph animation off" : "Turn graph animation on",
+        "aria-pressed": String(controls.animate),
+      },
+    });
+    setIcon(animBtn, "waves");
+    animBtn.addEventListener("click", controls.toggleAnimate);
+  }
 
-  const foldBtn = right.createEl("button", {
-    cls: "wf-refresh",
-    attr: { "aria-label": controls.anyExpanded ? "Collapse all maps" : "Expand all maps" },
-  });
-  setIcon(foldBtn, controls.anyExpanded ? "chevrons-down-up" : "chevrons-up-down");
-  foldBtn.addEventListener("click", () => controls.toggleAllMaps(controls.anyExpanded));
+  if (!controls.graphMode) {
+    const foldBtn = right.createEl("button", {
+      cls: "wf-refresh",
+      attr: { "aria-label": controls.anyExpanded ? "Collapse all maps" : "Expand all maps" },
+    });
+    setIcon(foldBtn, controls.anyExpanded ? "chevrons-down-up" : "chevrons-up-down");
+    foldBtn.addEventListener("click", () => controls.toggleAllMaps(controls.anyExpanded));
+  }
 
   const zoomOut = right.createEl("button", {
     cls: "wf-refresh",
@@ -188,8 +218,8 @@ function renderDesktopControls(right: HTMLElement, controls: ToolbarControls): v
   zoomOut.addEventListener("click", () => controls.adjustZoom(1 / 1.15));
   const zoomLabel = right.createEl("button", {
     cls: "wf-refresh wf-zoom-label",
-    text: `${Math.round(controls.zoom * 100)}%`,
-    attr: { "aria-label": "Reset zoom" },
+    text: controls.graphMode ? "Fit" : `${Math.round(controls.zoom * 100)}%`,
+    attr: { "aria-label": controls.graphMode ? "Fit graph to view" : "Reset zoom" },
   });
   zoomLabel.addEventListener("click", () => controls.setZoom(1));
   const zoomIn = right.createEl("button", {
@@ -198,6 +228,14 @@ function renderDesktopControls(right: HTMLElement, controls: ToolbarControls): v
   });
   setIcon(zoomIn, "zoom-in");
   zoomIn.addEventListener("click", () => controls.adjustZoom(1.15));
+  if (controls.graphMode) {
+    const respread = right.createEl("button", {
+      cls: "wf-refresh",
+      attr: { "aria-label": "Spread maps out again (resets moved map hubs)" },
+    });
+    setIcon(respread, "orbit");
+    respread.addEventListener("click", controls.respreadMaps);
+  }
 
   const modeBtn = right.createEl("button", {
     cls: "wf-refresh wf-mode-picker",
@@ -213,7 +251,7 @@ function renderDesktopControls(right: HTMLElement, controls: ToolbarControls): v
 
 function showModeMenu(event: MouseEvent, controls: ToolbarControls): void {
   const menu = new Menu();
-  for (const mode of ["tree", "list", "hybrid"] as const) {
+  for (const mode of ["graph", "tree", "list", "hybrid"] as const) {
     menu.addItem((item) =>
       item
         .setTitle(modeLabel(mode))
@@ -226,12 +264,14 @@ function showModeMenu(event: MouseEvent, controls: ToolbarControls): void {
 }
 
 function modeLabel(mode: ViewMode): string {
+  if (mode === "graph") return "Dependency graph";
   if (mode === "tree") return "Dependency tree";
   if (mode === "list") return "Actionability list";
   return "Hybrid";
 }
 
 function modeIcon(mode: ViewMode): string {
+  if (mode === "graph") return "network";
   if (mode === "tree") return "git-fork";
   if (mode === "list") return "list";
   return "columns-2";
@@ -246,7 +286,8 @@ function showMobileMenu(event: MouseEvent, model: Model, controls: ToolbarContro
       .onClick(controls.toggleSelectionMode),
   );
   menu.addSeparator();
-  for (const mode of ["tree", "list", "hybrid"] as const) {
+  // Graph and hybrid (graph + list) are desktop-only.
+  for (const mode of ["tree", "list"] as const) {
     menu.addItem((item) =>
       item
         .setTitle(modeLabel(mode))

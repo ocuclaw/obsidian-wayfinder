@@ -8,6 +8,7 @@
   --wf-afk: #7ec8ff;
   --wf-hitl: #ffb680;
   --wf-orphan: #e3b341;
+  --wf-fx-hot: #fff;
   padding: 0.75rem 1rem 2rem;
   overflow-y: auto;
   touch-action: pan-x pan-y; /* leave panning native; pinch is ours */
@@ -22,6 +23,7 @@ body.theme-light .wayfinder-view {
   --wf-afk: #0969da;
   --wf-hitl: #bc4c00;
   --wf-orphan: #9a6700;
+  --wf-fx-hot: #c9b2f7;
 }
 .wf-zoom-label {
   font-size: 0.72em; font-variant-numeric: tabular-nums;
@@ -70,6 +72,11 @@ body.theme-light .wayfinder-view {
   margin-left: auto; display: inline-flex; align-items: center; gap: 0.5rem;
   font-size: 0.75em; color: var(--text-faint);
 }
+/* Desktop: the sync text sits on its own row under the chips and buttons, so its
+   changing length never shifts or re-wraps the buttons. */
+.wf-sync-row { flex-basis: 100%; font-size: 0.75em; color: var(--text-faint); }
+body:not(.is-mobile) .wf-tally-right { margin-left: 0; }
+.wf-refresh-now.is-syncing { color: var(--text-accent); }
 .wf-refresh {
   display: inline-flex; align-items: center; padding: 0.25rem 0.4rem;
   background: transparent; border: 1px solid var(--background-modifier-border);
@@ -80,7 +87,7 @@ body.theme-light .wayfinder-view {
 .wf-repo-filter { gap: 0.3rem; }
 .wf-select-toggle { gap: 0.3rem; }
 .wf-filter-toggle, .wf-mode-picker { gap: 0.3rem; white-space: nowrap; }
-.wf-select-toggle.is-active, .wf-filter-toggle.is-active {
+.wf-select-toggle.is-active, .wf-filter-toggle.is-active, .wf-anim-toggle.is-active {
   color: var(--text-on-accent); background: var(--interactive-accent);
   border-color: var(--interactive-accent);
 }
@@ -312,6 +319,8 @@ body.theme-light .wayfinder-view {
 }
 .wf-notice-btn:hover { background: var(--background-modifier-active-hover); }
 @media (prefers-reduced-motion: no-preference) {
+  .wf-refresh-now.is-syncing svg { animation: wf-spin 1s linear infinite; }
+  @keyframes wf-spin { to { transform: rotate(360deg); } }
   .wf-frontier { animation: wf-breathe 2.6s ease-in-out infinite; }
   @keyframes wf-breathe {
     0%, 100% { box-shadow: 0 0 0 1px var(--tc), 0 0 9px color-mix(in srgb, var(--tc) 30%, transparent); }
@@ -342,3 +351,131 @@ body.theme-light .wayfinder-view {
 .wf-hc-prototype { color: var(--wf-prototype); }
 .wf-hc-task { color: var(--wf-task); }
 .wf-hc-map { color: var(--wf-map); }
+
+/* ── graph mode (force-directed) ── */
+.wayfinder-view.wf-graph-mode {
+  display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0.75rem;
+}
+.wf-graph-mode .wf-tally { margin-bottom: 0.6rem; }
+.wf-graph-hybrid {
+  flex: 1; min-height: 0;
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(18rem, 26rem); gap: 0.8rem;
+}
+.wf-graph-host {
+  flex: 1; min-height: 0; position: relative; overflow: hidden;
+  border: 1px solid var(--background-modifier-border); border-radius: 8px;
+  background: var(--background-primary-alt, var(--background-primary));
+}
+.wf-graph-side {
+  min-height: 0; overflow-y: auto; padding: 0 0.65rem 0.65rem;
+  border: 1px solid var(--background-modifier-border); border-radius: 8px;
+}
+.wf-graph-side .wf-pane-heading { padding-top: 0.7rem; }
+.wf-graph-svg {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  cursor: grab; touch-action: none; user-select: none;
+}
+.wf-graph-svg.is-dragging { cursor: grabbing; }
+
+/* edges: dashed = blocker still open, solid = satisfied */
+.wf-gedge { stroke-width: 1.2; fill: none; }
+.wf-gedge-open { stroke: var(--text-muted); }
+.wf-gedge-closed { stroke: var(--text-faint); }
+.wf-gedge-frontier { stroke: var(--wf-grilling); stroke-width: 1.6; }
+.wf-gedge-root { stroke: var(--text-faint); stroke-width: 1; }
+.wf-gedge-blocking { stroke-dasharray: 4 3; }
+
+/* nodes: fill = type colour (--tc from .wf-t-*) */
+.wf-gnode { cursor: pointer; outline: none; }
+.wf-gnode-dot { fill: var(--tc); stroke: var(--background-primary); stroke-width: 1.5; }
+.wf-gnode:hover .wf-gnode-dot, .wf-gnode:focus-visible .wf-gnode-dot {
+  stroke: var(--text-normal); stroke-width: 2;
+}
+.wf-gnode-label {
+  font-size: 10px; font-family: var(--font-monospace); fill: var(--text-muted);
+  pointer-events: none;
+}
+/* Chrome snaps axis-aligned text to whole pixels vertically, so during the sub-pixel
+   wave motion labels jumped while their dots glided. A rotation just past Skia's
+   axis-aligned tolerance (and far below visible) lifts the snap. Only while waving:
+   unsnapped text costs more to raster. */
+.wf-graph-svg.is-waving .wf-gnode-label { transform: rotate(0.05deg); }
+.wf-gnode-map .wf-gnode-label {
+  font-family: var(--font-interface); font-size: 11px; font-weight: 600; fill: var(--text-normal);
+}
+.wf-gnode-closed { opacity: 0.7; }
+.wf-gnode-closed .wf-gnode-label { fill: var(--text-muted); }
+.wf-gnode-track { fill: none; stroke: var(--background-modifier-border); stroke-width: 3; }
+.wf-gnode-progress { fill: none; stroke: var(--wf-map); stroke-width: 3; stroke-linecap: round; }
+.wf-gnode-halo { fill: none; stroke: none; }
+.wf-gnode-open .wf-gnode-dot { filter: drop-shadow(0 0 5px var(--tc)) drop-shadow(0 0 11px var(--tc)); }
+.wf-gnode-map.wf-gnode-open .wf-gnode-dot { filter: drop-shadow(0 0 8px var(--wf-map)) drop-shadow(0 0 18px var(--wf-map)); }
+.wf-gnode-frontier .wf-gnode-halo {
+  stroke: var(--tc); stroke-width: 2.5;
+  filter: drop-shadow(0 0 8px var(--tc)) drop-shadow(0 0 16px var(--tc));
+}
+.wf-gnode-frontier .wf-gnode-dot { filter: drop-shadow(0 0 10px var(--tc)); }
+.wf-gnode-frontier .wf-gnode-label { fill: var(--tc); font-weight: 700; }
+.wf-gnode-blocked .wf-gnode-halo {
+  stroke: color-mix(in srgb, var(--tc) 60%, transparent); stroke-width: 1.2; stroke-dasharray: 2 2;
+}
+.wf-gnode-pinned .wf-gnode-dot { stroke: var(--text-muted); }
+/* claimed (assigned) open ticket: a user glyph on the dot */
+.wf-gnode-claimed { color: var(--background-primary); stroke-width: 2.5; pointer-events: none; }
+.wf-gnode-sel { fill: none; stroke: var(--interactive-accent); stroke-width: 2.5; }
+.wf-gnode-pulse { fill: none; stroke: var(--tc); stroke-width: 2; opacity: 0; }
+.wf-gnode-pulse-claimed { stroke: var(--wf-grilling); }
+@media (prefers-reduced-motion: no-preference) {
+  .wf-gnode-frontier .wf-gnode-halo { animation: wf-gbreathe 2.6s ease-in-out infinite; }
+  @keyframes wf-gbreathe {
+    0%, 100% { filter: drop-shadow(0 0 4px var(--tc)); stroke-opacity: 0.6; }
+    50% { filter: drop-shadow(0 0 12px var(--tc)) drop-shadow(0 0 24px var(--tc)); stroke-opacity: 1; }
+  }
+  .wf-gnode-pulse { animation: wf-gpulse 1.4s ease-out 2; }
+  @keyframes wf-gpulse {
+    from { opacity: 0.9; stroke-width: 1; }
+    to { opacity: 0; stroke-width: 14; }
+  }
+}
+
+/* New on a sync: nodes grow in, edges fade in (graph.ts playback). The progress ring keeps
+   its rotate(-90) inside the animation, since a CSS transform replaces the attribute. */
+@media (prefers-reduced-motion: no-preference) {
+  .wf-gnode-enter > :not(.wf-gnode-label):not(.wf-gnode-progress):not(.wf-gnode-pulse) {
+    animation: wf-genter 520ms cubic-bezier(0.25, 1.7, 0.5, 1);
+  }
+  .wf-gnode-enter > .wf-gnode-progress { animation: wf-genter-ring 520ms cubic-bezier(0.25, 1.7, 0.5, 1); }
+  .wf-gnode-enter > .wf-gnode-label { animation: wf-gfade 400ms 200ms ease-out backwards; }
+  @keyframes wf-genter { from { transform: scale(0); } to { transform: scale(1); } }
+  @keyframes wf-genter-ring { from { transform: rotate(-90deg) scale(0); } to { transform: rotate(-90deg) scale(1); } }
+  @keyframes wf-gfade { from { opacity: 0; } to { opacity: 1; } }
+  .wf-gedge-enter { animation: wf-gedge-enter 600ms ease-out; }
+  @keyframes wf-gedge-enter { from { opacity: 0; stroke-width: 4; } }
+}
+
+/* map-complete celebration (graph-celebration.ts): cascade of light to the hub, then a shockwave */
+.wf-graph-fx { pointer-events: none; }
+.wf-fx-comet { fill: var(--wf-fx-hot); filter: drop-shadow(0 0 4px var(--wf-map)) drop-shadow(0 0 10px var(--wf-map)); }
+.wf-fx-comet-tail { stroke: var(--wf-map); stroke-linecap: round; stroke-width: 3; opacity: 0.7; }
+.wf-fx-ring { fill: none; stroke: var(--wf-map); }
+.wf-fx-ring-burst { stroke: var(--wf-fx-hot); }
+@media (prefers-reduced-motion: no-preference) {
+  .wf-fx-ignite .wf-gnode-dot { animation: wf-fx-ignite 0.7s ease-out; }
+  @keyframes wf-fx-ignite {
+    0% { fill: var(--wf-fx-hot); filter: drop-shadow(0 0 6px var(--wf-fx-hot)) drop-shadow(0 0 16px var(--wf-map)); }
+    100% { fill: var(--tc); }
+  }
+  .wf-fx-flare .wf-gnode-progress { animation: wf-fx-flare 1.6s ease-out; }
+  @keyframes wf-fx-flare {
+    0% { stroke: var(--wf-fx-hot); stroke-width: 9; filter: drop-shadow(0 0 10px var(--wf-map)) drop-shadow(0 0 24px var(--wf-map)); }
+    100% { stroke-width: 3; }
+  }
+  .wf-fx-flash .wf-gnode-dot { animation: wf-fx-flash 0.5s ease-out; }
+  @keyframes wf-fx-flash {
+    0% { fill: var(--wf-fx-hot); filter: drop-shadow(0 0 8px var(--wf-fx-hot)); }
+    100% { fill: var(--tc); }
+  }
+}
+
+/* Graph animation toggle off: freeze glow, pulse and flag animations. */
+.wf-graph-still .wf-graph-svg * { animation: none !important; }

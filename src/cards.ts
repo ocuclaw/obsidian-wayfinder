@@ -21,7 +21,7 @@ export function renderTicketCard(
   ticket: Ticket,
   map: MapTree,
   options: TicketCardOptions,
-): void {
+): HTMLElement {
   const card = root.createDiv({
     cls: `wf-ticket wf-t-${ticket.type}${options.asRow ? " wf-ticket-row" : ""}`,
   });
@@ -81,6 +81,7 @@ export function renderTicketCard(
     new TicketModal(options.app, options.plugin, ticket, map).open();
   });
   options.attachHover(card, ticket, map);
+  return card;
 }
 
 /**
