@@ -610,6 +610,7 @@ export class WayfinderView extends ItemView {
       toggleAnimate: () => this.toggleGraphAnimate(),
       toggleAllMaps: (expanded: boolean) => this.toggleAllMaps(visibleModel, expanded),
       setZoom: (zoom: number) => (this.graphMode ? this.graph.fit() : this.setZoom(zoom)),
+      respreadMaps: () => this.graph.respread(),
       adjustZoom: (factor: number) =>
         this.graphMode ? this.graph.zoomBy(factor) : this.setZoom(this.zoom * factor),
       setMode: (mode: ViewMode) => this.setViewMode(mode),

@@ -350,7 +350,7 @@ export class GraphCanvas {
     graph: GraphData,
     pulses: Map<string, Pulse>,
     entering: string[],
-    { smoothFit }: { smoothFit: boolean },
+    { smoothFit, forceLayout = false }: { smoothFit: boolean; forceLayout?: boolean },
   ): void {
     const options = this.options!;
     this.shown = graph;
@@ -361,7 +361,7 @@ export class GraphCanvas {
       .join(",");
     const topology = topologyKey(graph);
     const initial = this.lastKey === null;
-    const firstLayout = initial || mapIds !== this.lastMapIds;
+    const firstLayout = initial || forceLayout || mapIds !== this.lastMapIds;
     // Tickets or dependencies added/removed: re-settle. Only sizes changed (a ticket
     // closed or reopened): nudge, so the rest of the graph stays where it is.
     const reshaped = !firstLayout && topology !== this.lastTopology;
@@ -395,6 +395,21 @@ export class GraphCanvas {
       this.sim.alpha(0.08).restart();
     }
     if (motion) for (const id of completed) this.fx.celebrate(id, CELEBRATE_DELAY);
+  }
+
+  /**
+   * Lay the visible maps out again the way a cold load does: their hubs lose
+   * their anchors (where the user dragged them) and every node not pinned by the
+   * user is re-seeded around them.
+   */
+  respread(): void {
+    if (!this.options || !this.shown) return;
+    // Finish a running playback first, so the layout is for the synced graph.
+    const graph = this.playback?.to ?? this.shown;
+    this.stopPlayback();
+    for (const node of graph.nodes) if (node.kind === "map") this.mapAnchors.delete(node.id);
+    this.simNodes = new Map([...this.simNodes].filter(([id]) => this.pinned.has(id)));
+    this.render(graph, new Map(), [], { smoothFit: this.options.animate && !prefersReducedMotion(), forceLayout: true });
   }
 
   /** Record each map's progress; returns the maps whose last ticket closed since the last mount. */

@@ -27,6 +27,8 @@ export interface ToolbarControls {
   toggleAllMaps: (anyExpanded: boolean) => void;
   setZoom: (zoom: number) => void;
   adjustZoom: (factor: number) => void;
+  /** Graph: lay the visible maps out afresh, dropping where their hubs were dragged. */
+  respreadMaps: () => void;
   setMode: (mode: ViewMode) => void;
   setSelectedMap: (key: string | null) => void;
   setShowCompletedMaps: (show: boolean) => void;
@@ -226,6 +228,14 @@ function renderDesktopControls(right: HTMLElement, controls: ToolbarControls): v
   });
   setIcon(zoomIn, "zoom-in");
   zoomIn.addEventListener("click", () => controls.adjustZoom(1.15));
+  if (controls.graphMode) {
+    const respread = right.createEl("button", {
+      cls: "wf-refresh",
+      attr: { "aria-label": "Spread maps out again (resets moved map hubs)" },
+    });
+    setIcon(respread, "orbit");
+    respread.addEventListener("click", controls.respreadMaps);
+  }
 
   const modeBtn = right.createEl("button", {
     cls: "wf-refresh wf-mode-picker",
