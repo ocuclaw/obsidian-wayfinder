@@ -24,6 +24,7 @@ import {
   type GraphLink,
   type GraphNode,
 } from "./graph-model";
+import { Celebrations, newlyCompleted, type MapProgress } from "./graph-celebration";
 import type { HoverCards } from "./hover";
 import { mapSeparation } from "./map-separation";
 import type WayfinderPlugin from "./main";
@@ -44,6 +45,8 @@ const ZOOM_MIN = 0.15;
 const ZOOM_MAX = 4;
 const DRAG_THRESHOLD = 4;
 const HOVER_CTA = "Click for details + comments · right-click for actions";
+/** Let the last ticket's close pulse land before a map's celebration starts. */
+const CELEBRATE_DELAY = 600;
 
 interface SimNode extends SimulationNodeDatum {
   id: string;
@@ -153,7 +156,7 @@ export interface GraphMountOptions {
   plugin: WayfinderPlugin;
   hoverCards: HoverCards;
   selectionMode: boolean;
-  /** Wave motion on/off (CSS glow animations are toggled by the view). */
+  /** Wave motion and map-complete celebrations on/off (CSS glow animations are toggled by the view). */
   animate: boolean;
   selected(ticket: Ticket): boolean;
   changed(node: GraphNode): boolean;
@@ -174,7 +177,25 @@ interface Gesture {
 export class GraphCanvas {
   private simNodes = new Map<string, SimNode>();
   private waveTime = 0;
-  private waveFrame: number | null = null;
+  private waving = false;
+  /** One animation-frame loop serves both wave motion and celebrations. */
+  private frameId: number | null = null;
+  /** Each map's resolved/total at the last mount, to spot maps that just completed. */
+  private mapProgress: Map<string, MapProgress> | null = null;
+  private fxGroup: SVGGElement | null = null;
+  private fx = new Celebrations<SimNode>({
+    nodes: () => this.simNodes,
+    links: () => this.links,
+    force: (name, force) => void this.sim.force(name, force),
+    reheat: (alpha) => void this.sim.alpha(Math.max(this.sim.alpha(), alpha)).restart(),
+    element: (id) => this.nodeEls.get(id),
+    layer: () => this.fxGroup,
+    position: (node) => {
+      const [ox, oy] = this.wobble(node);
+      return [(node.x ?? 0) + ox, (node.y ?? 0) + oy];
+    },
+    requestFrames: () => this.requestFrame(),
+  });
   /** Tickets the user dragged into place. Map hubs are never in here: see mapAnchors. */
   private pinned = new Set<string>();
   /**
@@ -237,11 +258,14 @@ export class GraphCanvas {
     if (host !== this.host || !this.svg?.isConnected) this.buildScaffold(host);
     this.updateDom(graph);
     this.draw();
-    if (options.animate) this.startWaves();
+    const motion = options.animate && !prefersReducedMotion();
+    if (motion) this.startWaves();
     else {
       this.stopWaves();
+      this.fx.stop();
       this.waveTime = 0;
     }
+    const completed = this.trackProgress(graph);
 
     if (firstLayout) {
       // Pre-settle so the first paint is already close to its final shape,
@@ -256,6 +280,18 @@ export class GraphCanvas {
     } else if (resized) {
       this.sim.alpha(0.08).restart();
     }
+    if (motion) for (const id of completed) this.fx.celebrate(id, CELEBRATE_DELAY);
+  }
+
+  /** Record each map's progress; returns the maps whose last ticket closed since the last mount. */
+  private trackProgress(graph: GraphData): string[] {
+    const progress = new Map<string, MapProgress>();
+    for (const node of graph.nodes) {
+      if (node.map && node.kind === "map") progress.set(node.id, { resolved: node.map.resolved, total: node.map.total });
+    }
+    const completed = newlyCompleted(this.mapProgress, progress);
+    this.mapProgress = progress;
+    return completed;
   }
 
   /** Fix every map hub that has no anchor yet where the layout just put it. */
@@ -272,6 +308,9 @@ export class GraphCanvas {
 
   destroy(): void {
     this.stopWaves();
+    this.fx.stop();
+    if (this.frameId !== null) window.cancelAnimationFrame(this.frameId);
+    this.frameId = null;
     this.sim.stop();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
@@ -410,6 +449,7 @@ export class GraphCanvas {
   /** A fresh, empty canvas in `host`. */
   private buildScaffold(host: HTMLElement): void {
     this.resizeObserver?.disconnect();
+    this.fx.stop();
     this.host = host;
     const svg = document.createElementNS(SVG_NS, "svg");
     svg.addClass("wf-graph-svg");
@@ -419,6 +459,7 @@ export class GraphCanvas {
     this.viewport = viewport;
     this.edgesGroup = svgEl(viewport, "g", "wf-graph-edges");
     this.nodesGroup = svgEl(viewport, "g", "wf-graph-nodes");
+    this.fxGroup = svgEl(viewport, "g", "wf-graph-fx");
     this.nodeEls = new Map();
     this.nodeSigs = new Map();
 
@@ -593,7 +634,7 @@ export class GraphCanvas {
 
   /** Visual-only "liquid" offset: slow travelling waves; the simulation never sees it. */
   private wobble(node: SimNode): [number, number] {
-    if (this.waveFrame === null) return [0, 0];
+    if (!this.waving) return [0, 0];
     const x = node.x ?? 0;
     const y = node.y ?? 0;
     const t = this.waveTime;
@@ -603,21 +644,29 @@ export class GraphCanvas {
   }
 
   private startWaves(): void {
-    this.stopWaves();
-    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-    const loop = (ms: number): void => {
-      this.waveTime = ms / 1000;
-      this.draw();
-      this.waveFrame = window.requestAnimationFrame(loop);
-    };
-    this.waveFrame = window.requestAnimationFrame(loop);
+    this.waving = true;
     this.svg?.addClass("is-waving");
+    this.requestFrame();
   }
 
   private stopWaves(): void {
-    if (this.waveFrame !== null) window.cancelAnimationFrame(this.waveFrame);
-    this.waveFrame = null;
+    this.waving = false;
     this.svg?.removeClass("is-waving");
+  }
+
+  private requestFrame(): void {
+    if (this.frameId === null) this.frameId = window.requestAnimationFrame((ms) => this.onFrame(ms));
+  }
+
+  private onFrame(ms: number): void {
+    this.frameId = null;
+    if (this.waving) this.waveTime = ms / 1000;
+    const celebrating = this.fx.animating;
+    if (celebrating) this.fx.frame(ms);
+    this.draw();
+    // Shake rides on the viewport; also re-apply once after it ends to settle it.
+    if (celebrating || this.fx.animating) this.applyView();
+    if (this.waving || this.fx.animating) this.requestFrame();
   }
 
   private draw(): void {
@@ -625,7 +674,11 @@ export class GraphCanvas {
       const node = this.simNodes.get(id);
       if (!node) continue;
       const [ox, oy] = this.wobble(node);
-      el.setAttr("transform", `translate(${round((node.x ?? 0) + ox)},${round((node.y ?? 0) + oy)})`);
+      const scale = this.fx.scale(id);
+      el.setAttr(
+        "transform",
+        `translate(${round((node.x ?? 0) + ox)},${round((node.y ?? 0) + oy)})${scale !== 1 ? ` scale(${scale.toFixed(3)})` : ""}`,
+      );
     }
     for (const { link, el } of this.edgeEls) {
       const source = link.source as SimNode;
@@ -641,9 +694,10 @@ export class GraphCanvas {
   }
 
   private applyView(): void {
+    const [sx, sy] = this.fx.shake();
     this.viewport?.setAttr(
       "transform",
-      `translate(${round(this.view.x)},${round(this.view.y)}) scale(${this.view.k})`,
+      `translate(${round(this.view.x + sx)},${round(this.view.y + sy)}) scale(${this.view.k})`,
     );
   }
 
@@ -779,6 +833,16 @@ export class GraphCanvas {
           }, "Open anyway"),
         ),
     );
+    if (map && node.data.kind === "map" && map.total > 0 && map.resolved === map.total && this.options?.animate) {
+      menu.addItem((item) =>
+        item
+          .setTitle("Celebrate again")
+          .setIcon("party-popper")
+          .onClick(() => {
+            if (!prefersReducedMotion()) this.fx.celebrate(node.id);
+          }),
+      );
+    }
     if (this.pinned.size > 0) menu.addSeparator();
     if (this.pinned.has(node.id)) {
       menu.addItem((item) => item.setTitle("Unpin").setIcon("pin-off").onClick(() => this.unpin([node.id])));
@@ -829,6 +893,10 @@ function svgEl<K extends keyof SVGElementTagNameMap>(
   el.setAttribute("class", cls);
   parent.appendChild(el);
   return el;
+}
+
+function prefersReducedMotion(): boolean {
+  return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 }
 
 function clamp(value: number, min: number, max: number): number {

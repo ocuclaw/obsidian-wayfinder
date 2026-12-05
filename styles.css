@@ -8,6 +8,7 @@
   --wf-afk: #7ec8ff;
   --wf-hitl: #ffb680;
   --wf-orphan: #e3b341;
+  --wf-fx-hot: #fff;
   padding: 0.75rem 1rem 2rem;
   overflow-y: auto;
   touch-action: pan-x pan-y; /* leave panning native; pinch is ours */
@@ -22,6 +23,7 @@ body.theme-light .wayfinder-view {
   --wf-afk: #0969da;
   --wf-hitl: #bc4c00;
   --wf-orphan: #9a6700;
+  --wf-fx-hot: #c9b2f7;
 }
 .wf-zoom-label {
   font-size: 0.72em; font-variant-numeric: tabular-nums;
@@ -433,6 +435,30 @@ body:not(.is-mobile) .wf-tally-right { margin-left: 0; }
   @keyframes wf-gpulse {
     from { opacity: 0.9; stroke-width: 1; }
     to { opacity: 0; stroke-width: 14; }
+  }
+}
+
+/* map-complete celebration (graph-celebration.ts): cascade of light to the hub, then a shockwave */
+.wf-graph-fx { pointer-events: none; }
+.wf-fx-comet { fill: var(--wf-fx-hot); filter: drop-shadow(0 0 4px var(--wf-map)) drop-shadow(0 0 10px var(--wf-map)); }
+.wf-fx-comet-tail { stroke: var(--wf-map); stroke-linecap: round; stroke-width: 3; opacity: 0.7; }
+.wf-fx-ring { fill: none; stroke: var(--wf-map); }
+.wf-fx-ring-burst { stroke: var(--wf-fx-hot); }
+@media (prefers-reduced-motion: no-preference) {
+  .wf-fx-ignite .wf-gnode-dot { animation: wf-fx-ignite 0.7s ease-out; }
+  @keyframes wf-fx-ignite {
+    0% { fill: var(--wf-fx-hot); filter: drop-shadow(0 0 6px var(--wf-fx-hot)) drop-shadow(0 0 16px var(--wf-map)); }
+    100% { fill: var(--tc); }
+  }
+  .wf-fx-flare .wf-gnode-progress { animation: wf-fx-flare 1.6s ease-out; }
+  @keyframes wf-fx-flare {
+    0% { stroke: var(--wf-fx-hot); stroke-width: 9; filter: drop-shadow(0 0 10px var(--wf-map)) drop-shadow(0 0 24px var(--wf-map)); }
+    100% { stroke-width: 3; }
+  }
+  .wf-fx-flash .wf-gnode-dot { animation: wf-fx-flash 0.5s ease-out; }
+  @keyframes wf-fx-flash {
+    0% { fill: var(--wf-fx-hot); filter: drop-shadow(0 0 8px var(--wf-fx-hot)); }
+    100% { fill: var(--tc); }
   }
 }
 
